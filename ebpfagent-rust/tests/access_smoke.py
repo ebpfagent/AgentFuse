@@ -77,6 +77,8 @@ def main():
             assert control(task, 'status')['blocked']
             assert confirmed(send(frame(task, [ALLOW])))
             assert not control(task, 'status')['blocked']
+            # 监督程序保留查询接口，收到停止信号后等待任务自然结束。
+            proc.send_signal(signal.SIGTERM)
             proc.wait(timeout=16)
             assert proc.returncode == 0 and not endpoint.exists() and not endpoint.parent.exists()
         except BaseException:
