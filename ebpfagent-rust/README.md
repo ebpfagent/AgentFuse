@@ -77,3 +77,7 @@ sudo python3 tests/runtime_smoke.py
 SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgroup 中仍有任务时继续维护网络策略和控制接口，全部任务退出后清理资源。status 返回 shutdown_pending 标识待退出状态。被保护任务处于独立进程组，不接收监督程序所在终端的 Ctrl+C。
 
 冻结任务需先显式解冻或结束，否则监督程序会持续等待。SIGKILL、崩溃及跨重启的保护持久性尚未实现。
+
+## 普通用户控制接入
+
+通过 AGENTFUSE_CONTROL_UID 为独立控制用户开放任务专用 JSON 接口。身份配置、Go 配置字段及任务对应关系见 [联调接入](INTEGRATION.md)。

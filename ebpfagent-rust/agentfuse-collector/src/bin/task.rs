@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 #[path = "../control.rs"]
 mod control;
+#[path = "../control_endpoint.rs"]
+mod control_endpoint;
 use aya::{
     maps::{Array, MapData, PerCpuArray},
     programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType},
@@ -101,23 +103,6 @@ impl control::Backend for Kernel<'_> {
     }
 }
 
-fn root_peer(s: &UnixStream) -> Result<()> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 || cred.uid != 0 {
-        bail!("control peer must be root")
-    }
-    Ok(())
-}
 // Polling windows are approximate: bytes observed at a boundary are checked
 // before reset, so a burst cannot disappear between two samples.
 struct Budget {
@@ -203,6 +188,13 @@ fn run(
     uid: u32,
     gid: u32,
 ) -> Result<()> {
+    let controller_uid = std::env::var("AGENTFUSE_CONTROL_UID")
+        .ok()
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    if let Some(value) = controller_uid {
+        control_endpoint::validate_uid(value, uid)?;
+    }
     let mut bpf = Ebpf::load_file(&a[2])?;
     let mut block = Array::<_, u32>::try_from(bpf.take_map("BLOCK").context("BLOCK missing")?)?;
     let counts =
@@ -237,6 +229,11 @@ fn run(
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     let _socket_guard = SocketGuard(socket.clone());
     listener.set_nonblocking(true)?;
+    let endpoint = controller_uid
+        .map(|value| control_endpoint::Endpoint::create(&a[1], value))
+        .transpose()?;
+    let binding_info = json!({"target":a[1],"task_uid":uid,"cgroup":cg,"cgroup_device":identity.0,"cgroup_inode":identity.1,"control_socket":endpoint.as_ref().map(|e|e.path.to_string_lossy().to_string()),"control_uid":controller_uid,"control_peer_uid":0,"control_version":2});
+    eprintln!("{}", json!({"event":"task_binding","binding":binding_info}));
     let procs = OpenOptions::new()
         .write(true)
         .open(cg.join("cgroup.procs"))?;
@@ -309,9 +306,22 @@ fn run(
                 json!({"event":"trip","task_id":a[1],"reason":"network_byte_budget","allowed_bytes":totals[0]})
             );
         }
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                if root_peer(&s).is_err() {
+        let accepted = match listener.accept() {
+            Ok((s, _)) => Ok((s, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => match &endpoint {
+                Some(ep) => ep.listener.accept().map(|(s, _)| (s, true)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match accepted {
+            Ok((mut s, delegated)) => {
+                let expected_uid = if delegated {
+                    endpoint.as_ref().expect("delegated endpoint").uid
+                } else {
+                    0
+                };
+                if control_endpoint::peer_uid(&s).ok() != Some(expected_uid) {
                     continue;
                 }
                 s.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -344,6 +354,10 @@ fn run(
                     }
                     continue;
                 }
+                // 授权控制入口仅接受 JSON，不能操作本地管理命令。
+                if delegated {
+                    continue;
+                }
                 let result: Result<()> = match op {
                     "trip" => block
                         .set(0, 1, 0)
@@ -369,7 +383,7 @@ fn run(
                     }
                     _ => Err(anyhow::anyhow!("unknown command")),
                 };
-                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
+                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"binding":binding_info,"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
                 let _ = writeln!(s, "{reply}");
                 if op == "shutdown" && !populated(cg)? {
                     break;
