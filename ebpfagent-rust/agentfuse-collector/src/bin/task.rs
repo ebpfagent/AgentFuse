@@ -171,7 +171,7 @@ fn main() -> Result<()> {
     let cg = PathBuf::from(BASE).join(&a[1]);
     fs::create_dir(&cg).context("task ID already exists; inspect it before reuse")?;
     let result = run(&a, &cg, &socket, budget, window, uid, gid);
-    // 仅删除本次创建且为空的目录。非空任务保留供人工处置。
+    // 仅清理本次创建的空 cgroup；仍有成员的 cgroup 保留。
     let _ = fs::remove_dir(&cg);
     result
 }
@@ -224,7 +224,7 @@ fn run(
     let fd = procs.as_raw_fd();
     let mut cmd = Command::new(&a[8]);
     cmd.args(&a[9..]);
-    // 在 exec 之前加入 cgroup，避免网络请求发生在归组之前。
+    // 子进程在 exec 前加入任务 cgroup，使后续新建 socket 归属该任务。
     // pre_exec 中仅使用 async-signal-safe 系统调用。
     unsafe {
         cmd.pre_exec(move || {
@@ -325,7 +325,7 @@ fn run(
                         .map_err(Into::into),
                     "status" => Ok(()),
                     "shutdown" => {
-                        // 只有整个 cgroup 为空才退出，避免关闭保护后遗留子进程。
+                        // cgroup 中全部进程退出后才允许关闭监督程序。
                         if populated(cg)? {
                             Err(anyhow::anyhow!(
                                 "task still populated; stop task before shutdown"

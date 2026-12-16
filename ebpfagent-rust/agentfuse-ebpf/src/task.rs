@@ -8,7 +8,7 @@ use aya_ebpf::{
 #[map]
 static BLOCK: Array<u32> = Array::with_max_entries(1, 0);
 // 每 CPU 独立累积：允许字节、允许包数、丢弃字节、丢弃包数。
-// skb 长度包含协议开销，不能解释为 Token 或已由远端接收的字节。
+// skb 长度包含协议开销及重传，与 Token 用量和远端接收量分别统计。
 #[map]
 static COUNTERS: PerCpuArray<u64> = PerCpuArray::with_max_entries(4, 0);
 #[cgroup_skb(egress)]
