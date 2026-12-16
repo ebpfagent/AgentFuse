@@ -1,3 +1,20 @@
+# AgentFuse 当前 Rust 开发版本
+
+新版 Rust 工程位于 `ebpfagent-rust/`，替换原 Rust 实现；仓库不再保留额外的 `ebpf2/` 目录。Git 分支名仍为 `rust-ebpf2`。
+
+```bash
+cd ebpfagent-rust
+cargo run --locked -p xtask -- build
+cargo test --locked -p agentfuse-collector
+sudo python3 tests/runtime_smoke.py
+```
+
+运行方法及边界见 [Rust README](ebpfagent-rust/README.md)、[控制协议](ebpfagent-rust/CONTROL_PROTOCOL.md) 和 [验证记录](ebpfagent-rust/VALIDATION.md)。新版控制接口与旧事件管道不同，不应直接沿用下方旧 collector 管道命令。Go 真实联调尚未完成。
+
+以下为原项目历史说明，描述旧 Rust 实现；旧源码可从 Git 历史查阅。
+
+---
+
 # ebpfagent
 
 ebpfagent 是一个基于 eBPF 的 AI Agent 行为安全监测系统。Rust 侧通过内核态 eBPF 程序采集目标进程的关键系统调用和 SSL/TLS 明文数据，用户态 Rust 程序读取 RingBuf、按 1 秒窗口聚合事件，以 JSON 行格式输出。Go 侧接收聚合事件流，从安全异常、资源滥用和逻辑行为三个维度进行多层次的异常检测与告警。

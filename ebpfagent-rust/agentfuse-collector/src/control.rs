@@ -169,6 +169,7 @@ mod tests {
         fn block(&mut self, b: bool) -> Result<()> {
             self.calls.push(format!("block:{b}"));
             if !b && self.fail_allow {
+                self.blocked = false; // Simulate failure AFTER a side effect.
                 bail!("allow failed")
             };
             self.blocked = b;
@@ -366,6 +367,36 @@ mod tests {
         f.c.path = f.dir.join("missing/state.json");
         assert!(!applied(&send(&mut f, command("a", "resume", &[ALLOW]))));
         assert!(f.b.blocked && f.c.has_hold());
+    }
+    #[test]
+    fn journal_capacity_reserves_active_recovery() {
+        let mut f = fixture();
+        assert!(applied(&send(&mut f, command("active", "block", &[BLOCK]))));
+        for i in 0..512 {
+            f.c.state
+                .commands
+                .insert(format!("past-{i}"), vec![BLOCK.into()]);
+        }
+        assert!(applied(&send(
+            &mut f,
+            command("active", "resume", &[ALLOW])
+        )));
+        assert!(!f.b.blocked);
+        let count = f.b.calls.len();
+        assert!(!applied(&send(&mut f, command("new", "block", &[BLOCK]))));
+        assert_eq!(count, f.b.calls.len());
+    }
+    #[test]
+    fn failed_allow_reasserts_block_before_reply() {
+        let mut f = fixture();
+        send(&mut f, command("active", "block", &[BLOCK]));
+        f.b.fail_allow = true;
+        assert!(!applied(&send(
+            &mut f,
+            command("active", "resume", &[ALLOW])
+        )));
+        assert!(f.b.blocked && f.c.has_hold());
+        assert_eq!(f.b.calls.last().unwrap(), "block:true");
     }
     #[test]
     fn rejects_unknown_fields_and_oversized_frames() {
@@ -597,8 +628,10 @@ impl Controller {
             if previous != actions {
                 bail!("conflicting command reuse")
             }
-        } else if self.state.commands.len() >= 512 {
-            bail!("journal capacity reached; start a new task")
+        } else if self.state.commands.len() >= 508 && self.state.owner.is_none() {
+            // Reserve space for the active incident's block/freeze and recovery
+            // variants. Capacity must never prevent an existing owner recovering.
+            bail!("journal capacity reached; new incidents disabled")
         }
         if let Some(active) = &self.state.owner {
             if active != owner {
@@ -652,7 +685,12 @@ impl Controller {
                     if self.state.frozen || backend.frozen()? {
                         bail!("target still frozen")
                     };
-                    backend.block(false)?;
+                    if let Err(e) = backend.block(false) {
+                        // A backend can fail after changing the map (e.g. failed
+                        // read-back). Reassert protection before reporting failure.
+                        let _ = backend.block(true);
+                        return Err(e);
+                    }
                     self.state.blocked = false;
                     if let Err(e) = self.save() {
                         let _ = backend.block(true);

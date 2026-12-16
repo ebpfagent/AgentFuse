@@ -13,4 +13,3 @@ path = "src/main.rs"
 [[bin]]
 name = "agentfuse-task-ebpf"
 path = "src/task.rs"
-

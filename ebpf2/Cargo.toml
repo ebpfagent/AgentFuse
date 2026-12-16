@@ -1,9 +1,0 @@
-[workspace]
-members = ["agentfuse-ebpf", "agentfuse-collector", "xtask"]
-resolver = "2"
-
-[profile.release]
-panic = "abort"
-lto = true
-codegen-units = 1
-
