@@ -1,5 +1,5 @@
 [package]
-name = "zhy-ebpf"
+name = "agentfuse-ebpf"
 version = "0.1.0"
 edition = "2021"
 
@@ -7,5 +7,9 @@ edition = "2021"
 aya-ebpf = "0.1.1"
 
 [[bin]]
-name = "zhy-ebpf"
+name = "agentfuse-ebpf"
 path = "src/main.rs"
+
+[[bin]]
+name = "agentfuse-task-ebpf"
+path = "src/task.rs"

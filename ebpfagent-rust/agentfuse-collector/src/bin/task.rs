@@ -1,0 +1,399 @@
+use anyhow::{bail, Context, Result};
+#[path = "../control.rs"]
+mod control;
+use aya::{
+    maps::{Array, MapData, PerCpuArray},
+    programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType},
+    Ebpf,
+};
+use serde_json::json;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
+const BASE: &str = "/sys/fs/cgroup/agentfuse";
+const RUN: &str = "/run/agentfuse";
+const STATE: &str = "/var/lib/agentfuse";
+
+struct Kernel<'a> {
+    map: &'a mut Array<MapData, u32>,
+    cg: &'a PathBuf,
+    identity: (u64, u64),
+    local: bool,
+}
+impl control::Backend for Kernel<'_> {
+    fn verify_target(&self) -> Result<()> {
+        let m = fs::metadata(self.cg)?;
+        if (m.dev(), m.ino()) != self.identity {
+            bail!("cgroup identity changed")
+        }
+        Ok(())
+    }
+    fn supports_freeze(&self) -> bool {
+        self.cg.join("cgroup.freeze").exists()
+    }
+    fn block(&mut self, value: bool) -> Result<()> {
+        self.map.set(0, u32::from(value || self.local), 0)?;
+        if self.map.get(&0, 0)? != u32::from(value || self.local) {
+            bail!("map verification failed")
+        }
+        Ok(())
+    }
+    fn frozen(&self) -> Result<bool> {
+        if !self.supports_freeze() {
+            return Ok(false);
+        }
+        // Include a pending request, not just the asynchronously reached state.
+        Ok(fs::read_to_string(self.cg.join("cgroup.freeze"))?.trim() == "1")
+    }
+    fn freeze(&mut self, value: bool) -> Result<()> {
+        fs::write(self.cg.join("cgroup.freeze"), if value { "1" } else { "0" })?;
+        let start = Instant::now();
+        loop {
+            let expected = if value { "frozen 1" } else { "frozen 0" };
+            if fs::read_to_string(self.cg.join("cgroup.events"))?
+                .lines()
+                .any(|s| s == expected)
+            {
+                return Ok(());
+            }
+            if start.elapsed() > Duration::from_millis(300) {
+                bail!("freeze effect unconfirmed")
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn local_hold(&self) -> bool {
+        self.local
+    }
+    fn blocked(&self) -> Result<bool> {
+        Ok(self.map.get(&0, 0)? != 0)
+    }
+}
+
+fn root_peer(s: &UnixStream) -> Result<()> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || cred.uid != 0 {
+        bail!("control peer must be root")
+    }
+    Ok(())
+}
+// Polling windows are approximate: bytes observed at a boundary are checked
+// before reset, so a burst cannot disappear between two samples.
+struct Budget {
+    baseline: u64,
+    since: Duration,
+    window: Duration,
+    limit: u64,
+}
+impl Budget {
+    fn reset(&mut self, total: u64, now: Duration) {
+        self.baseline = total;
+        self.since = now;
+    }
+    fn exceeded(&mut self, total: u64, now: Duration) -> bool {
+        let exceeded = total.saturating_sub(self.baseline) > self.limit;
+        if now.saturating_sub(self.since) >= self.window {
+            self.reset(total, now);
+        }
+        exceeded
+    }
+}
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn main() -> Result<()> {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().map(String::as_str) == Some("doctor") {
+        println!(
+            "{}",
+            json!({"cgroup_v2":std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),"root":unsafe{libc::geteuid()}==0,"platform":std::env::consts::ARCH})
+        );
+        return Ok(());
+    }
+    if a.len() < 2 || !valid_id(&a[1]) {
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor")
+    }
+    let socket = PathBuf::from(RUN).join(format!("{}.sock", a[1]));
+    if a[0] != "run" {
+        if !["status", "trip", "resume", "shutdown"].contains(&a[0].as_str()) {
+            bail!("unknown command")
+        }
+        let mut s = UnixStream::connect(socket)?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.write_all(a[0].as_bytes())?;
+        s.shutdown(std::net::Shutdown::Write)?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        println!("{out}");
+        return Ok(());
+    }
+    if a.len() < 9 || a[7] != "--" {
+        bail!("run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND...")
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("run requires root")
+    }
+    let budget: u64 = a[3].parse()?;
+    let window: u64 = a[4].parse()?;
+    let uid: u32 = a[5].parse()?;
+    let gid: u32 = a[6].parse()?;
+    if budget == 0 || window < 100 || uid == 0 || uid == u32::MAX || gid == 0 || gid == u32::MAX {
+        bail!("budget>0, window>=100ms and non-root UID/GID required")
+    }
+    fs::create_dir_all(BASE)?;
+    fs::create_dir_all(RUN)?;
+    fs::set_permissions(RUN, fs::Permissions::from_mode(0o700))?;
+    let cg = PathBuf::from(BASE).join(&a[1]);
+    fs::create_dir(&cg).context("task ID already exists; inspect it before reuse")?;
+    let result = run(&a, &cg, &socket, budget, window, uid, gid);
+    // 仅清理本次创建的空 cgroup；仍有成员的 cgroup 保留。
+    let _ = fs::remove_dir(&cg);
+    result
+}
+fn run(
+    a: &[String],
+    cg: &PathBuf,
+    socket: &PathBuf,
+    budget: u64,
+    window: u64,
+    uid: u32,
+    gid: u32,
+) -> Result<()> {
+    let mut bpf = Ebpf::load_file(&a[2])?;
+    let mut block = Array::<_, u32>::try_from(bpf.take_map("BLOCK").context("BLOCK missing")?)?;
+    let counts =
+        PerCpuArray::<_, u64>::try_from(bpf.take_map("COUNTERS").context("COUNTERS missing")?)?;
+    block.set(0, 0, 0)?;
+    let p: &mut CgroupSkb = bpf
+        .program_mut("task_egress")
+        .context("program missing")?
+        .try_into()?;
+    p.load()?;
+    p.attach(
+        File::open(cg)?,
+        CgroupSkbAttachType::Egress,
+        CgroupAttachMode::Single,
+    )?;
+    let meta = fs::metadata(cg)?;
+    let identity = (meta.dev(), meta.ino());
+    fs::create_dir_all(STATE)?;
+    fs::set_permissions(STATE, fs::Permissions::from_mode(0o700))?;
+    let binding = format!(
+        "{}:{}:{}",
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+        identity.0,
+        identity.1
+    );
+    let mut controller = control::Controller::create(
+        &a[1],
+        binding,
+        PathBuf::from(STATE).join(format!("{}.json", a[1])),
+    )?;
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let _socket_guard = SocketGuard(socket.clone());
+    listener.set_nonblocking(true)?;
+    let procs = OpenOptions::new()
+        .write(true)
+        .open(cg.join("cgroup.procs"))?;
+    let fd = procs.as_raw_fd();
+    let mut cmd = Command::new(&a[8]);
+    cmd.args(&a[9..]);
+    // 子进程在 exec 前加入任务 cgroup，使后续新建 socket 归属该任务。
+    // pre_exec 中仅使用 async-signal-safe 系统调用。
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    let mut local_hold = false;
+    let clock = Instant::now();
+    let mut meter = Budget {
+        baseline: 0,
+        since: Duration::ZERO,
+        window: Duration::from_millis(window),
+        limit: budget,
+    };
+    let mut leader_exit = None;
+    eprintln!(
+        "task {} started pid={} (stdout/stderr belong to child)",
+        a[1],
+        child.id()
+    );
+    loop {
+        if leader_exit.is_none() {
+            leader_exit = child.try_wait()?;
+        }
+        let mut totals = [0u64; 4];
+        for (i, total) in totals.iter_mut().enumerate() {
+            *total = counts
+                .get(&(i as u32), 0)?
+                .iter()
+                .fold(0u64, |s, v| s.saturating_add(*v));
+        }
+        let blocked = block.get(&0, 0)? != 0;
+        if !blocked && meter.exceeded(totals[0], clock.elapsed()) {
+            block.set(0, 1, 0)?;
+            local_hold = true;
+            eprintln!(
+                "{}",
+                json!({"event":"trip","task_id":a[1],"reason":"network_byte_budget","allowed_bytes":totals[0]})
+            );
+        }
+        match listener.accept() {
+            Ok((mut s, _)) => {
+                if root_peer(&s).is_err() {
+                    continue;
+                }
+                s.set_read_timeout(Some(Duration::from_millis(200)))?;
+                s.set_write_timeout(Some(Duration::from_millis(200)))?;
+                let buf = match control::read_frame(&mut s) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("invalid control frame: {e}");
+                        continue;
+                    }
+                };
+                let op = std::str::from_utf8(&buf).unwrap_or("").trim();
+                if op.starts_with('{') {
+                    let was_blocked = block.get(&0, 0)? != 0;
+                    let mut backend = Kernel {
+                        map: &mut block,
+                        cg,
+                        identity,
+                        local: local_hold,
+                    };
+                    match controller.handle(&buf, &mut backend) {
+                        Ok(reply) => {
+                            let _ = writeln!(s, "{reply}");
+                        }
+                        Err(e) => eprintln!("control request rejected: {e}"),
+                    }
+                    // A successful remote recovery begins a fresh local window.
+                    if was_blocked && block.get(&0, 0)? == 0 {
+                        meter.reset(totals[0], clock.elapsed());
+                    }
+                    continue;
+                }
+                let result: Result<()> = match op {
+                    "trip" => block
+                        .set(0, 1, 0)
+                        .map(|_| local_hold = true)
+                        .map_err(Into::into),
+                    "resume" => block
+                        .set(0, u32::from(controller.has_hold()), 0)
+                        .map(|_| {
+                            local_hold = false;
+                            meter.reset(totals[0], clock.elapsed());
+                        })
+                        .map_err(Into::into),
+                    "status" => Ok(()),
+                    "shutdown" => {
+                        // cgroup 中全部进程退出后才允许关闭监督程序。
+                        if populated(cg)? {
+                            Err(anyhow::anyhow!(
+                                "task still populated; stop task before shutdown"
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => Err(anyhow::anyhow!("unknown command")),
+                };
+                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"blocked":block.get(&0,0)?!=0,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
+                let _ = writeln!(s, "{reply}");
+                if op == "shutdown" && !populated(cg)? {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+fn populated(cg: &Path) -> Result<bool> {
+    Ok(fs::read_to_string(cg.join("cgroup.events"))?
+        .lines()
+        .any(|l| l == "populated 1"))
+}
+struct SocketGuard(PathBuf);
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn meter() -> Budget {
+        Budget {
+            baseline: 0,
+            since: Duration::ZERO,
+            window: Duration::from_secs(1),
+            limit: 100,
+        }
+    }
+    #[test]
+    fn boundary_burst_is_not_discarded() {
+        assert!(meter().exceeded(101, Duration::from_secs(1)));
+    }
+    #[test]
+    fn exact_limit_and_window_reset() {
+        let mut m = meter();
+        assert!(!m.exceeded(100, Duration::from_secs(1)));
+        assert!(!m.exceeded(200, Duration::from_millis(1500)));
+        assert!(m.exceeded(201, Duration::from_millis(1600)));
+    }
+    #[test]
+    fn resume_discards_previous_usage() {
+        let mut m = meter();
+        assert!(m.exceeded(500, Duration::from_millis(10)));
+        m.reset(500, Duration::from_millis(20));
+        assert!(!m.exceeded(501, Duration::from_millis(30)));
+    }
+    #[test]
+    fn rejects_path_escape() {
+        for id in ["", "..", "a/b", "a.sock", "a b"] {
+            assert!(!valid_id(id))
+        }
+        assert!(valid_id("task-12_A"));
+    }
+}

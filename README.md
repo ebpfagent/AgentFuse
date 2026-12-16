@@ -1,148 +1,124 @@
-# ebpfagent
+# AgentFuse
 
-ebpfagent 是一个基于 eBPF 的 AI Agent 行为安全监测系统。Rust 侧通过内核态 eBPF 程序采集目标进程的关键系统调用和 SSL/TLS 明文数据，用户态 Rust 程序读取 RingBuf、按 1 秒窗口聚合事件，以 JSON 行格式输出。Go 侧接收聚合事件流，从安全异常、资源滥用和逻辑行为三个维度进行多层次的异常检测与告警。
+AgentFuse 面向 Coding Agent 的资源消耗监控与控制场景，由 Go 业务模块和 Rust 系统执行器组成。
 
-当前代码默认只关注进程名为 `agent` 的目标进程，用于降低无关系统噪声和用户态解析压力。
-
-## 功能概览
-
-- 进程启动监控：采集 `execve` 事件。
-- 文件访问监控：采集 `openat` 事件。
-- 文件删除监控：采集 `unlink` / `unlinkat` 事件。
-- 网络连接监控：采集 `connect` 事件，记录 IPv4 目标 IP 和端口。
-- 进程/线程派生监控：采集 `clone`、`clone3`、`fork`、`vfork` 类事件。
-- SSL/TLS 明文采集：通过 OpenSSL `SSL_write` / `SSL_read` 尝试采集请求和响应明文。
-- SSL 数据方向：将 `SSL_write` 标记为写方向，将 `SSL_read` 标记为读方向。
-- 用户态聚合输出：Rust collector 从 RingBuf 读取事件，按 1 秒窗口聚合后输出 JSON。
-- 事件输出：当前只输出采集结果，不在 collector 内做规则判断。
-
-## 项目结构
-
-```
-my_rust_ebpf/
-├── Cargo.toml              # Rust workspace 配置
-├── rust-toolchain.toml     # nightly + rust-src 工具链配置
-├── zhy-ebpf/               # 内核态 eBPF 程序
-├── zhy-collector/          # 用户态采集与聚合程序
-└── xtask/                  # 构建和运行辅助命令
-```
-
-实际入口是 `zhy-ebpf/src/main.rs` 和 `zhy-collector/src/main.rs`。
-
-## 环境要求
-
-- Linux 环境
-- Rust nightly
-- rust-src 组件
-- 支持 eBPF 的 Linux 内核
-- sudo 权限
-- OpenSSL 动态库 libssl.so
-
-## 构建
-
-构建全部：
-```
-cargo xtask build
-```
-
-仅构建 eBPF：
-```
-cargo xtask build-ebpf
-```
-
-仅构建用户态 collector：
-```
-cargo xtask build-user
-```
-
-## 运行
-
-```
-cargo xtask run
-```
-
-等价于：
-```
-sudo -E target/release/zhy-collector target/bpfel-unknown-none/release/zhy-ebpf
-```
-
-也可以手动指定 eBPF 对象路径：
-```
-sudo -E target/release/zhy-collector /path/to/zhy-ebpf
-```
-
-## 输出格式
-
-collector 每秒输出一行 JSON 数组。数组中的每个对象表示一个聚合后的事件。
-
-示例：
-```json
-[
-  {
-    "pid": 12345,
-    "comm": "agent",
-    "event_type": 3,
-    "count": 2,
-    "first_time_ns": 1000000000,
-    "last_time_ns": 1000000500,
-    "dst_ip": "93.184.216.34",
-    "dst_port": 443
-  }
-]
-```
-
-字段说明：
-
-| 字段 | 说明 |
+| 目录 | 职责 |
 |---|---|
-| pid | 进程 ID |
-| comm | 进程名 |
-| event_type | 事件类型编号 |
-| count | 当前 1 秒窗口内聚合次数 |
-| first_time_ns | 当前聚合窗口内首次事件时间戳 |
-| last_time_ns | 当前聚合窗口内最后一次事件时间戳 |
-| path | 文件路径、执行路径或载荷内容 |
-| dst_ip | 网络连接目标 IPv4 地址 |
-| dst_port | 网络连接目标端口 |
-| ssl_data | SSL/TLS 明文数据 |
-| ssl_direction | SSL/TLS 数据方向，0 表示写入请求，1 表示读取响应 |
+| ebpfagent-go/ | Go 业务模块 |
+| ebpfagent-rust/ | 任务隔离、网络统计、熔断与控制执行 |
 
-事件类型：
+## Rust 模块
 
-| 编号 | 事件 |
+Rust 执行器基于 Aya/eBPF 和 cgroup v2，为新建任务提供独立的出站网络统计与控制，并通过本地 socket 接收控制命令。
+
+```bash
+cd ebpfagent-rust
+cargo run --locked -p xtask -- build
+cargo test --locked -p agentfuse-collector
+sudo python3 tests/runtime_smoke.py
+```
+
+环境准备、使用方法和适用范围见 [Rust 说明](ebpfagent-rust/README.md)。接口见 [控制协议](ebpfagent-rust/CONTROL_PROTOCOL.md)，验证结果见 [验证记录](ebpfagent-rust/VALIDATION.md)。
+
+当前 Rust 已完成编译和单元测试验证，完整内核运行验收及 Go 实际联调仍待完成。原系统调用采集工程的历史实现保留在 Git 提交记录中。
+
+
+## Rust 系统架构
+
+Rust 模块由内核态 eBPF 程序、用户态任务监督程序和控制协议模块组成。任务在启动命令执行前加入独立 cgroup v2，后续子进程继承归属。每个任务加载独立的网络控制程序和统计映射，使流量策略以任务为单位执行。
+
+```text
+被保护任务及子进程
+        │ 出站 IP 数据包
+        ▼
+cgroup egress / eBPF
+        ├── 读取 BLOCK 映射，决定放行或丢弃
+        └── 更新每 CPU 字节数、数据包计数
+                         │
+                         ▼
+                  Rust 任务监督程序
+                         ├── 周期读取统计量
+                         ├── 评估流量窗口阈值
+                         └── 接收本地控制请求
+                                      │
+                                      ▼
+                         更新网络策略或 cgroup 冻结状态
+```
+
+### 模块划分
+
+| 模块 | 实现职责 |
 |---|---|
-| 1 | execve |
-| 2 | openat |
-| 3 | connect |
-| 4 | unlink / unlinkat |
-| 5 | clone / clone3 / fork / vfork |
-| 6 | SSL/TLS 明文数据 |
+| agentfuse-ebpf/src/task.rs | 出站数据包放行/丢弃及每 CPU 计数 |
+| agentfuse-collector/src/bin/task.rs | cgroup 创建、任务启动、统计轮询、控制入口和退出清理 |
+| agentfuse-collector/src/control.rs | Go v1/v2 协议、目标校验、事故归属、恢复与重复请求处理 |
+| xtask/ | eBPF 及用户态构建 |
+| tests/runtime_smoke.py | 本地流量与控制流程的运行验证 |
 
-## 实现说明
+工程另保留 syscall 采集入口用于对照。当前任务防护以 `task` 为入口，网络统计来自 cgroup egress，不依赖应用语言或 SDK 的事件上报。
 
-### 内核态事件采集
+### 流量统计与熔断
 
-eBPF 程序运行在内核态，受 verifier、栈空间和 helper 调用规则限制。内核态只读取必要参数、填充固定长度结构体并写入 RingBuf；事件解释和规则判断放在用户态处理。
+eBPF 使用每 CPU 计数器记录允许字节、允许包数、丢弃字节和丢弃包数。用户态约每 25 ms 汇总一次统计量，按配置的近似固定窗口与字节阈值判断是否触发熔断。触发后更新 BLOCK 映射，后续出站数据包由内核钩子执行丢弃。
 
-### 固定长度事件结构
+统计单位为 skb 长度，包含协议开销和重传；它不等于 Token、费用或远端实际接收量。用户态轮询存在调度延迟，触发前可能产生额外流量。Token 和费用阈值通过业务控制接口对接。
 
-内核态事件使用 `#[repr(C)]` 和固定长度数组：`comm: [u8; 16]`、`path: [u8; 256]`。这样可以避免动态内存分配，保证 eBPF 程序更容易通过 verifier，同时保持内核态和用户态的二进制结构一致。
+### 任务启动与权限
 
-### RingBuf + 1 秒聚合
+监督程序需要 root 权限管理 cgroup 和加载 eBPF。被保护命令在 exec 前加入任务 cgroup，再切换到指定的非 root UID/GID，移除附加组并设置 no_new_privs。控制 socket 检查对端 UID，目前仅允许 root 客户端。
 
-内核态通过 ZHY_EVENTS RingBuf 输出原始事件。用户态 collector 读取事件后批量合并到 HashMap 中，最后每秒统一序列化输出。这种方式可以减少锁竞争，也能避免下游服务直接面对高频原始日志。
+任务主进程退出后，监督程序继续管理仍存活的子进程。只有整个 cgroup 清空后才允许 shutdown。持久记录保留任务 ID 与绑定信息，新任务使用新的 ID，防止同名目标被误认为原任务。
 
-### SSL/TLS 明文采集
+### 控制与恢复
 
-通过 uprobe 读取 OpenSSL 的 SSL_write 和 SSL_read 缓冲区：SSL_write 读取发送前缓冲区，SSL_read 读取返回后的缓冲区。如果运行环境中没有找到 libssl.so，或者 uprobe 挂载失败，collector 会跳过该能力，基础系统调用监控仍可继续运行。
+文本接口提供 status、trip、resume、shutdown。Go JSON 协议支持能力查询、网络阻断、冻结、解冻和网络恢复。冻结动作写入 cgroup.freeze，并等待 cgroup.events 确认状态；网络动作更新内核映射并读回确认。
 
-## 注意事项
+本地流量限制与远端事故限制分别管理。文本 resume 只解除本地限制，不能解除仍由远端事故持有的限制。远端恢复请求检查事故归属、目标绑定和截止时间，避免旧事故的恢复操作解除新事故的保护。
 
-- 当前目标进程名硬编码为 `agent`。如需监控其他进程，需要修改 `zhy-ebpf/src/main.rs` 中的 `ZHY_TARGET_COMM`。
-- 当前网络连接解析主要处理 IPv4，即 AF_INET。
-- eBPF 程序需要 root 权限或等效能力才能加载和附加。
-- RingBuf 满时可能丢弃事件，collector 不做重试。
-- SSL/TLS 明文采集依赖目标程序使用的 TLS 实现和系统动态库情况，不保证所有程序都能捕获。
+控制记录包括任务绑定、事故归属及命令。执行器支持运行期间的重复命令与部分失败重试；日志容量接近上限时保留活跃事故的恢复空间。网络放行后核验失败时会尝试重新阻断，该补偿操作本身仍可能失败。
+
+### 运行示例
+
+完成前述构建后，在 `ebpfagent-rust/` 目录执行：
+
+```bash
+TASK_UID=$(id -u)
+TASK_GID=$(id -g)
+TASK_ID=demo-$(date +%s)
+sudo ./target/release/task run "$TASK_ID" \
+  target/bpfel-unknown-none/release/agentfuse-task-ebpf \
+  1048576 10000 "$TASK_UID" "$TASK_GID" -- /usr/bin/sleep 30
+```
+
+示例配置 10 秒窗口、1 MiB 出站流量阈值；sleep 仅演示任务生命周期。另一终端使用实际任务 ID 执行以下命令：
+
+```bash
+sudo ./target/release/task status <任务ID>
+sudo ./target/release/task trip <任务ID>
+sudo ./target/release/task resume <任务ID>
+# 任务及子进程全部退出后执行
+sudo ./target/release/task shutdown <任务ID>
+```
+
+### 验证与当前进度
+
+| 项目 | 当前状态 |
+|---|---|
+| 单元测试 | 25 项通过，目录迁移后复测通过 |
+| 静态检查 | task 的 Clippy 严格检查通过 |
+| 用户态构建 | Release 构建通过 |
+| 文件写入与手动熔断 | 上一版本运行记录显示 PASS，当前版本待完整复测 |
+| 自动熔断及 JSON 控制运行测试 | 测试脚本已实现，完整通过记录待补充 |
+| Go 实际客户端联调 | 待完成 |
+| TCP 长连接、IPv6、多任务及性能对比 | 待验证 |
+
+单元测试覆盖窗口边界、协议字段、目标校验、命令顺序、事故隔离、重复恢复、日志故障与容量边界。模拟后端测试与内核实际运行测试分别记录，具体命令和证据见 Rust 验证文档。
+
+### 适用范围
+
+当前保护范围为执行器启动的普通任务及其子进程的出站 IP 流量。外部代理代发、继承的外部 socket 和特权进程主动逃逸尚未形成覆盖结论。已发送请求无法撤回，远端费用可能继续结算。
+
+BPF 链接尚未持久化，监督程序异常退出后网络保护可能解除，冻结状态可能遗留。跨重启接管、低权限控制服务及模型降级等上层恢复功能仍待实现。
 
 ---
 
