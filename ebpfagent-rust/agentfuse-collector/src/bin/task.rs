@@ -25,6 +25,25 @@ use std::{
 const BASE: &str = "/sys/fs/cgroup/agentfuse";
 const RUN: &str = "/run/agentfuse";
 const STATE: &str = "/var/lib/agentfuse";
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn request_stop(_: libc::c_int) {
+    // 信号处理函数仅设置原子标志；清理在主循环中执行。
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+fn install_stop_handlers() -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = request_stop as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    Ok(())
+}
 
 struct Kernel<'a> {
     map: &'a mut Array<MapData, u32>,
@@ -222,7 +241,10 @@ fn run(
         .write(true)
         .open(cg.join("cgroup.procs"))?;
     let fd = procs.as_raw_fd();
+    install_stop_handlers()?;
     let mut cmd = Command::new(&a[8]);
+    // 独立进程组避免终端 Ctrl+C 同时中断被保护任务。
+    cmd.process_group(0);
     cmd.args(&a[9..]);
     // 子进程在 exec 前加入任务 cgroup，使后续新建 socket 归属该任务。
     // pre_exec 中仅使用 async-signal-safe 系统调用。
@@ -251,6 +273,7 @@ fn run(
         limit: budget,
     };
     let mut leader_exit = None;
+    let mut shutdown_pending = false;
     eprintln!(
         "task {} started pid={} (stdout/stderr belong to child)",
         a[1],
@@ -259,6 +282,16 @@ fn run(
     loop {
         if leader_exit.is_none() {
             leader_exit = child.try_wait()?;
+        }
+        if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) && !shutdown_pending {
+            shutdown_pending = true;
+            eprintln!(
+                "{}",
+                json!({"event":"shutdown_deferred","task_id":a[1],"reason":"waiting_for_task_exit"})
+            );
+        }
+        if shutdown_pending && leader_exit.is_some() && !populated(cg)? {
+            break;
         }
         let mut totals = [0u64; 4];
         for (i, total) in totals.iter_mut().enumerate() {
@@ -336,13 +369,17 @@ fn run(
                     }
                     _ => Err(anyhow::anyhow!("unknown command")),
                 };
-                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"blocked":block.get(&0,0)?!=0,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
+                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
                 let _ = writeln!(s, "{reply}");
                 if op == "shutdown" && !populated(cg)? {
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(e.into()),
         }
         std::thread::sleep(Duration::from_millis(25));
