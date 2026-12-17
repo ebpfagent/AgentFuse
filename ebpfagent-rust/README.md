@@ -81,3 +81,7 @@ SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgro
 ## 普通用户控制接入
 
 通过 AGENTFUSE_CONTROL_UID 为独立控制用户开放任务专用 JSON 接口。身份配置、Go 配置字段及任务对应关系见 [联调接入](INTEGRATION.md)。
+
+## 进程事件身份
+
+事件采集器使用进程创建时间区分 PID 实例，通过 pidfd 确认进程退出并执行信号动作。Go 字段定义及接入规则见 [进程事件协议 v2](PROCESS_EVENTS.md)。该协议与 task 控制协议独立。

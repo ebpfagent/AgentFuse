@@ -3,10 +3,11 @@
 
 use aya_ebpf::{
     helpers::{
-        bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_user,
+        bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
+        bpf_get_current_task, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     },
     macros::{map, tracepoint},
-    maps::{HashMap, RingBuf},
+    maps::{Array, HashMap, RingBuf},
     programs::TracePointContext,
 };
 
@@ -31,6 +32,8 @@ pub struct AgentFuseEvent {
     pub tgid: u32,
     pub _pad0: u32,
     pub timestamp_ns: u64,
+    pub process_start_boottime_ns: u64,
+    pub cgroup_id: u64,
     pub bytes: u64,
     pub comm: [u8; 16],
     pub fd: i32,
@@ -49,6 +52,8 @@ impl AgentFuseEvent {
             tgid: 0,
             _pad0: 0,
             timestamp_ns: 0,
+            process_start_boottime_ns: 0,
+            cgroup_id: 0,
             bytes: 0,
             comm: [0; 16],
             fd: -1,
@@ -74,7 +79,10 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(512 * 1024, 0);
 
 // 用户态在启动时写入需要监控的 TGID。未列入该表的进程不会产生事件。
 #[map]
-static TARGET_PIDS: HashMap<u32, u8> = HashMap::with_max_entries(64, 0);
+static TARGET_PIDS: HashMap<u32, u64> = HashMap::with_max_entries(64, 0);
+// group_leader、start_boottime 偏移和每个时钟刻度的纳秒数由用户态写入。
+#[map]
+static IDENTITY_CONFIG: Array<u64> = Array::with_max_entries(3, 0);
 
 #[used]
 #[no_mangle]
@@ -118,10 +126,7 @@ pub fn agentfuse_tp_exit(ctx: TracePointContext) -> u32 {
 #[inline(always)]
 fn emit_simple(_ctx: TracePointContext, event_type: u32) -> u32 {
     if let Some(event) = base_event(event_type) {
-        // sched_process_exit 会为线程触发。仅在主线程退出时清理进程策略状态。
-        if event_type == EVENT_EXIT && event.pid != event.tgid {
-            return 0;
-        }
+        // 此处输出线程退出；整个线程组的结束由用户态 pidfd 确认。
         let _ = EVENTS.output(&event, 0);
     }
     0
@@ -202,7 +207,20 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     let pid = pid_tgid as u32;
     let tgid = (pid_tgid >> 32) as u32;
 
-    if unsafe { TARGET_PIDS.get(&tgid).is_none() } {
+    let expected_ticks = *unsafe { TARGET_PIDS.get(&tgid) }?;
+    let leader_offset = *IDENTITY_CONFIG.get(0)?;
+    let start_offset = *IDENTITY_CONFIG.get(1)?;
+    let tick_ns = *IDENTITY_CONFIG.get(2)?;
+    if tick_ns == 0 || leader_offset > 65536 || start_offset > 65536 {
+        return None;
+    }
+    let task = unsafe { bpf_get_current_task() };
+    let leader: u64 = unsafe { bpf_probe_read_kernel((task + leader_offset) as *const u64).ok()? };
+    if leader == 0 {
+        return None;
+    }
+    let start: u64 = unsafe { bpf_probe_read_kernel((leader + start_offset) as *const u64).ok()? };
+    if start == 0 || start / tick_ns != expected_ticks {
         return None;
     }
 
@@ -210,6 +228,8 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     event.pid = pid;
     event.tgid = tgid;
     event.timestamp_ns = unsafe { bpf_ktime_get_ns() };
+    event.process_start_boottime_ns = start;
+    event.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
     event.comm = bpf_get_current_comm().unwrap_or([0; 16]);
     Some(event)
 }

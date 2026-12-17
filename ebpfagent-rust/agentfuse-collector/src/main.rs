@@ -1,4 +1,5 @@
 mod policy;
+mod process_identity;
 
 use std::{
     convert::TryInto,
@@ -9,7 +10,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use aya::{
-    maps::{HashMap as AyaHashMap, RingBuf},
+    maps::{Array, HashMap as AyaHashMap, RingBuf},
     programs::TracePoint,
     Ebpf,
 };
@@ -31,6 +32,8 @@ struct AgentFuseEvent {
     tgid: u32,
     _pad0: u32,
     timestamp_ns: u64,
+    process_start_boottime_ns: u64,
+    cgroup_id: u64,
     bytes: u64,
     comm: [u8; 16],
     fd: i32,
@@ -74,6 +77,11 @@ struct Cli {
 
 #[derive(Serialize)]
 struct FuseAlert {
+    schema_version: u32,
+    stream_id: String,
+    boot_id: String,
+    tgid: u32,
+    process_start_boottime_ns: u64,
     kind: &'static str,
     pid: u32,
     action: FuseAction,
@@ -86,8 +94,18 @@ struct FuseAlert {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = parse_args()?;
+    let process = process_identity::ProcessHandle::open(cli.pid)?;
+    let layout = process_identity::offsets(&std::fs::read("/sys/kernel/btf/vmlinux")?)?;
     let mut bpf = Ebpf::load_file(&cli.ebpf_path)
         .with_context(|| format!("failed to load eBPF object: {}", cli.ebpf_path))?;
+
+    let mut identity_config = Array::<_, u64>::try_from(
+        bpf.take_map("IDENTITY_CONFIG")
+            .context("IDENTITY_CONFIG missing; rebuild eBPF object")?,
+    )?;
+    identity_config.set(0, layout.0 as u64, 0)?;
+    identity_config.set(1, layout.1 as u64, 0)?;
+    identity_config.set(2, 1_000_000_000 / process.ticks_per_second, 0)?;
 
     bind_tracepoint(
         &mut bpf,
@@ -118,8 +136,11 @@ async fn main() -> Result<()> {
     let target_map = bpf
         .take_map("TARGET_PIDS")
         .ok_or_else(|| anyhow!("TARGET_PIDS map not found"))?;
-    let mut target_pids: AyaHashMap<_, u32, u8> = AyaHashMap::try_from(target_map)?;
-    target_pids.insert(cli.pid, 1, 0)?;
+    let mut target_pids: AyaHashMap<_, u32, u64> = AyaHashMap::try_from(target_map)?;
+    target_pids.insert(cli.pid, process.start_ticks, 0)?;
+    if process.exited()? {
+        bail!("target exited during probe attachment");
+    }
 
     let events_map = bpf
         .take_map("EVENTS")
@@ -145,8 +166,26 @@ async fn main() -> Result<()> {
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
+    let mut lifetime = tokio::time::interval(std::time::Duration::from_millis(100));
+    let stream_id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+        .trim()
+        .to_string();
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"collector_ready","tgid":cli.pid,"process_start_ticks":process.start_ticks,"stream_id":stream_id})
+    );
+    let mut observed_start = None;
+    let mut sequence = 0u64;
     loop {
         tokio::select! {
+            _ = lifetime.tick() => {
+                if process.exited()? {
+                    target_pids.remove(&cli.pid)?;
+                    if let Some(start) = observed_start { policy.retire(cli.pid, start); }
+                    println!("{}", serde_json::json!({"schema_version":2,"kind":"process_exit","stream_id":stream_id,"boot_id":process.boot_id,"tgid":cli.pid,"process_start_boottime_ns":observed_start,"process_start_ticks":process.start_ticks,"source":"pidfd","timestamp_source":"userspace_observation"}));
+                    break;
+                }
+            }
             _ = &mut ctrl_c => {
                 eprintln!("[agentfuse] received Ctrl-C, exiting");
                 break;
@@ -156,6 +195,14 @@ async fn main() -> Result<()> {
                 let ring = guard.get_inner_mut();
                 while let Some(raw) = ring.next() {
                     let Some(event) = decode_event(&raw) else { continue };
+                    if process.exited()? { continue; }
+                    if event.tgid != cli.pid || event.process_start_boottime_ns == 0 || event.process_start_boottime_ns / (1_000_000_000 / process.ticks_per_second) != process.start_ticks { continue; }
+                    if observed_start.is_some_and(|start| start != event.process_start_boottime_ns) { bail!("process identity changed; refusing mixed instances"); }
+                    observed_start = Some(event.process_start_boottime_ns);
+                    sequence += 1;
+                    let event_kind = match event.event_type {1=>"execve_enter",2=>"connect_enter",3=>"write_enter",4=>"sendto_enter",5=>"thread_exit",_=>"unknown"};
+                    let comm_end=event.comm.iter().position(|b|*b==0).unwrap_or(event.comm.len());
+                    println!("{}",serde_json::json!({"schema_version":2,"kind":"process_event","stream_id":stream_id,"sequence":sequence,"boot_id":process.boot_id,"tgid":event.tgid,"tid":event.pid,"process_start_boottime_ns":event.process_start_boottime_ns,"event_monotonic_ns":event.timestamp_ns,"cgroup_id":event.cgroup_id,"comm":String::from_utf8_lossy(&event.comm[..comm_end]),"event_type":event_kind,"requested_bytes":event.bytes,"fd":event.fd,"dst_port":u16::from_be(event.dst_port_be)}));
                     if let Some(trigger) = policy.observe(to_policy_event(&event)) {
                         let reason = match trigger.reason {
                             TriggerReason::EventRate => "event_rate",
@@ -163,6 +210,11 @@ async fn main() -> Result<()> {
                             TriggerReason::EventRateAndByteVolume => "event_rate_and_byte_volume",
                         };
                         let alert = FuseAlert {
+                            schema_version:2,
+                            stream_id:stream_id.clone(),
+                            boot_id:process.boot_id.clone(),
+                            tgid:trigger.tgid,
+                            process_start_boottime_ns:trigger.process_start_boottime_ns,
                             kind: "fuse_triggered",
                             pid: trigger.tgid,
                             action: cli.action,
@@ -172,7 +224,7 @@ async fn main() -> Result<()> {
                             timestamp_ns: event.timestamp_ns,
                         };
                         println!("{}", serde_json::to_string(&alert)?);
-                        apply_action(cli.action, trigger.tgid)?;
+                        apply_action(cli.action, &process)?;
                     }
                 }
                 guard.clear_ready();
@@ -267,7 +319,7 @@ fn try_bind_tracepoint(bpf: &mut Ebpf, program: &str, category: &str, name: &str
 }
 
 fn decode_event(raw: &[u8]) -> Option<AgentFuseEvent> {
-    if raw.len() < size_of::<AgentFuseEvent>() {
+    if raw.len() != size_of::<AgentFuseEvent>() {
         return None;
     }
     let mut holder = MaybeUninit::<AgentFuseEvent>::uninit();
@@ -296,6 +348,7 @@ fn to_policy_event(event: &AgentFuseEvent) -> PolicyEvent {
     PolicyEvent {
         kind,
         tgid: event.tgid,
+        process_start_boottime_ns: event.process_start_boottime_ns,
         timestamp_ns: event.timestamp_ns,
         bytes: event.bytes,
         dst_port,
@@ -306,23 +359,20 @@ fn seconds_to_ns(seconds: u64) -> u64 {
     seconds.saturating_mul(1_000_000_000)
 }
 
-fn apply_action(action: FuseAction, pid: u32) -> Result<()> {
+fn apply_action(action: FuseAction, process: &process_identity::ProcessHandle) -> Result<()> {
     match action {
         FuseAction::Log => Ok(()),
-        FuseAction::Stop => send_signal(pid, 19, "SIGSTOP"),
-        FuseAction::Terminate => send_signal(pid, 15, "SIGTERM"),
+        FuseAction::Stop => process.signal(libc::SIGSTOP),
+        FuseAction::Terminate => process.signal(libc::SIGTERM),
     }
 }
 
-fn send_signal(pid: u32, signal: i32, name: &str) -> Result<()> {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+    #[test]
+    fn reject_old_event_layout() {
+        assert!(decode_event(&[0; 64]).is_none());
+        assert_eq!(size_of::<AgentFuseEvent>(), 80);
     }
-    let rc = unsafe { kill(pid as i32, signal) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to send {name} to pid {pid}"));
-    }
-    eprintln!("[agentfuse] sent {name} to pid {pid}");
-    Ok(())
 }
