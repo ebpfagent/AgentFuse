@@ -5,6 +5,8 @@ mod control;
 mod control_endpoint;
 #[path = "../lifecycle.rs"]
 mod lifecycle;
+#[path = "../standby.rs"]
+mod standby;
 use aya::{
     maps::{Array, MapData, PerCpuArray},
     programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType},
@@ -255,6 +257,11 @@ fn run(
         .open(cg.join("cgroup.procs"))?;
     let fd = procs.as_raw_fd();
     install_stop_handlers()?;
+    let standby = match std::env::var("AGENTFUSE_STANDBY").as_deref() {
+        Ok("1") => Some(standby::Standby::start(&a[1], cg, &mut block)?),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => bail!("AGENTFUSE_STANDBY must be 0 or 1"),
+    };
     let mut cmd = Command::new(&a[8]);
     // 独立进程组避免终端 Ctrl+C 同时中断被保护任务。
     cmd.process_group(0);
@@ -276,7 +283,15 @@ fn run(
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(guard) = standby {
+                guard.finish()?;
+            }
+            return Err(e.into());
+        }
+    };
     let mut local_hold = false;
     let clock = Instant::now();
     let mut meter = Budget {
@@ -399,7 +414,7 @@ fn run(
                     }
                     _ => Err(anyhow::anyhow!("unknown command")),
                 };
-                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"binding":binding_info,"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
+                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"standby_enabled":standby.is_some(),"binding":binding_info,"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
                 let _ = writeln!(s, "{reply}");
                 if op == "shutdown" && !populated(cg)? {
                     break;
@@ -414,12 +429,13 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    if let Some(guard) = standby {
+        guard.finish()?;
+    }
     Ok(())
 }
 fn populated(cg: &Path) -> Result<bool> {
-    Ok(fs::read_to_string(cg.join("cgroup.events"))?
-        .lines()
-        .any(|l| l == "populated 1"))
+    lifecycle::flag(&fs::read_to_string(cg.join("cgroup.events"))?, "populated")
 }
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {

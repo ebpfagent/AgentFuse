@@ -33,7 +33,7 @@ pub fn acquire(id: &str) -> Result<File> {
     Ok(file)
 }
 
-fn flag(events: &str, name: &str) -> Result<bool> {
+pub fn flag(events: &str, name: &str) -> Result<bool> {
     let mut values = events
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -95,7 +95,8 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
     let events = fs::read_to_string(cg.join("cgroup.events"))?;
     let populated = flag(&events, "populated")?;
     let frozen = flag(&events, "frozen")?;
-    let mut report = json!({"task_id":id,"supervisor_lock_held":locked,"populated":populated,
+    let marker = Path::new(RUN).join(format!("{id}.standby"));
+    let mut report = json!({"task_id":id,"standby_block_confirmed":locked && marker.exists(),"supervisor_lock_held":locked,"populated":populated,
         "frozen":frozen,"journal_blocked":journal.blocked,"journal_frozen":journal.frozen,
         "cleanup_eligible":eligible(locked,populated,frozen).is_ok(),"cleaned":false});
     if cleanup {
@@ -132,6 +133,9 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
         }
         if admin_present {
             fs::remove_file(socket)?;
+        }
+        if marker.try_exists()? {
+            fs::remove_file(&marker)?;
         }
         fs::remove_dir(&cg)?;
         fs::remove_file(lock_path(id))?;
