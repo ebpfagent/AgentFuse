@@ -5,6 +5,8 @@ mod control;
 mod control_endpoint;
 #[path = "../lifecycle.rs"]
 mod lifecycle;
+#[path = "../limits.rs"]
+mod limits;
 #[path = "../monitor.rs"]
 mod monitor;
 #[path = "../resources.rs"]
@@ -470,6 +472,9 @@ fn run(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    resources
+        .limits
+        .sample(&a[1], cg, block.get(&0, 0).ok().map(|v| v != 0));
     if let Some(guard) = standby {
         guard.finish()?;
     }

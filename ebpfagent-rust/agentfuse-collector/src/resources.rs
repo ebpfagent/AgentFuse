@@ -15,7 +15,7 @@ fn threshold(value: Option<&str>, scale: u64) -> Result<Option<u64>> {
         .transpose()
 }
 
-fn setting(key: &str, scale: u64) -> Result<Option<u64>> {
+pub(super) fn setting(key: &str, scale: u64) -> Result<Option<u64>> {
     let raw = std::env::var_os(key);
     let value = raw
         .as_ref()
@@ -76,6 +76,7 @@ impl Alert {
 
 #[derive(Default)]
 pub struct Resources {
+    pub limits: super::limits::Limits,
     cpu: Alert,
     memory: Alert,
     previous: Option<(Duration, u64)>,
@@ -88,6 +89,7 @@ impl Resources {
         let mut tracker = Self::default();
         tracker.cpu.limit = setting("AGENTFUSE_CPU_WARN_PCT", 1)?;
         tracker.memory.limit = setting("AGENTFUSE_MEM_WARN_MIB", 1 << 20)?;
+        tracker.limits = super::limits::Limits::prepare(cg)?;
         if !cg.join("memory.current").exists() {
             let base = cg.parent().context("missing task parent")?;
             if fs::read_to_string(base.join("cgroup.controllers"))
@@ -143,6 +145,9 @@ impl Resources {
         "cpu_warn_pct":self.cpu.limit,"memory_warn_bytes":self.memory.limit,
         "cpu_alert":self.cpu.visible(cpu.is_some()),"memory_alert":self.memory.visible(mem.is_some())
         });
+        if let Some(row) = self.limits.sample(id, cg, Some(blocked)) {
+            self.snapshot["limits"] = row;
+        }
         for (metric, event) in [("cpu", cpu_event), ("memory", mem_event)] {
             if let Some(event) = event {
                 monitor::record(id, event, metric, true, Some(blocked), Some(&self.snapshot));

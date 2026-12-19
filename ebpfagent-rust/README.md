@@ -167,3 +167,27 @@ task list --json 的 resources 对象提供 cpu_usage_usec、cpu_pct、memory_by
 如果任务缺少 memory.current，执行器会尝试在 /sys/fs/cgroup/agentfuse/cgroup.subtree_control 启用 memory 控制器。该设置对本目录下的子任务持续生效。若仍不可用，未配置内存告警的任务继续运行，显式要求内存告警的任务则在启动负载前报错。
 
 运行 sudo python3 tests/resources_smoke.py 可验证负载升高与回落时的告警顺序、重复告警抑制和出站状态。测试使用本地计算和 48 MiB 临时内存映射。
+
+### 按任务限制资源
+
+在启动任务时设置以下环境变量。各项独立生效，只接受正整数。留空请直接省略对应变量，任务仍受父 cgroup 的限制。
+
+| 变量 | 内核配置 | 含义 |
+| --- | --- | --- |
+| AGENTFUSE_CPU_MAX_PCT | cpu.max | 每 100 毫秒的 CPU 时间配额，100 代表一个逻辑核，150 代表一个半核 |
+| AGENTFUSE_MEM_MAX_MIB | memory.max | 任务组内存上限，单位 MiB。未单独限制交换空间 |
+| AGENTFUSE_PIDS_MAX | pids.max | 同时存在的线程总数，包括主进程、子进程及其线程 |
+
+从普通用户终端执行以下示例，为任务分配半核、256 MiB 内存和 32 个线程名额。
+
+~~~sh
+sudo env AGENTFUSE_CPU_MAX_PCT=50 AGENTFUSE_MEM_MAX_MIB=256 AGENTFUSE_PIDS_MAX=32 \
+  target/release/task run limited target/bpfel-unknown-none/release/agentfuse-task-ebpf \
+  10000000 60000 "$(id -u)" "$(id -g)" -- /bin/sleep 30
+~~~
+
+执行器仅在 AgentFuse 父目录按需启用控制器，任务结束后保留控制器。上限写入各任务的 cgroup 并在启动负载前读回核对，任何一项设置失败都会取消本次启动。CPU 配额用尽后内核暂缓调度。内存达到上限时内核尝试回收，回收不足时可能终止组内进程。线程名额耗尽时创建请求可能返回 EAGAIN。设置告警时可将告警阈值设在资源上限以下。
+
+通过 task list --json 查看 resources.limits。每 500 毫秒采样一次，监督程序正常退出前再读取一次。未配置或不可读的计数显示为 null。task logs 的 cpu_throttled、memory_limit、oom_kill、pids_denied 分别记录限速周期、内存触限、组内进程被 OOM 终止和创建被拒。resources.delta 为本次新增计数。内存触限与 OOM 终止分别计数，单凭 oom_kill 无法判断是否由本任务上限引起。
+
+运行 sudo python3 tests/limits_smoke.py 核对三项内核配置、CPU 限速和进程创建被拒的审计记录。测试不主动触发 OOM。
