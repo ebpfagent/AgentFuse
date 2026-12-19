@@ -147,3 +147,23 @@ ALLOWED_B 和 DROPPED_PKT 分别为任务启动以来放行的字节数和丢弃
 审计文件位于 /var/lib/agentfuse/events.jsonl，每行记录一次操作。ts_ms 为 Unix 毫秒时间戳，source 标识操作来源，ok 表示操作结果，blocked 表示操作后的出站限制状态。多动作控制请求共用整次请求的结果与最终网络状态。日志不保存命令原文。查询只扫描文件末尾 256 KiB，logs 最多返回 50 条匹配记录，watch 显示最近 6 条。日志写入失败时监督进程向标准错误输出告警，继续执行网络策略。长期运行时需配置日志轮转。
 
 运行 sudo python3 tests/monitor_smoke.py 可核对本地与控制协议触发的熔断、恢复、快照清理和审计顺序。
+
+### CPU 与内存告警
+
+执行器每 500 毫秒读取任务 cgroup 的 cpu.stat 和 memory.current，统计范围包括任务及其子进程。CPU% 按两次采样间的 CPU 时间增量与实际经过时间计算，单核满载为 100%，多核并行可超过 100%。MEM_MiB 反映 cgroup 当前计入的内存，包含文件缓存等开销。首次采样尚无 CPU 增量，缺失值显示为短横线。
+
+告警默认关闭。启动任务时可单独设置 CPU 或内存阈值，取值为正整数。以下示例以单核 80% 和 512 MiB 为阈值，任务运行 30 秒。
+
+~~~sh
+sudo env AGENTFUSE_CPU_WARN_PCT=80 AGENTFUSE_MEM_WARN_MIB=512 \
+  target/release/task run demo target/bpfel-unknown-none/release/agentfuse-task-ebpf \
+  10000000 60000 "$(id -u)" "$(id -g)" -- /bin/sleep 30
+~~~
+
+从普通用户终端启动示例，在另一终端运行 sudo target/release/task watch。连续三个样本达到或超过阈值时，ALERT 列显示 CPU、MEM 或 CPU+MEM，日志记录 resource_high。连续三个样本低于阈值的 90% 时记录 resource_recovered。缺失样本中断连续计数。告警仅用于观察，不执行熔断、冻结或终止操作。
+
+task list --json 的 resources 对象提供 cpu_usage_usec、cpu_pct、memory_bytes、cpu_warn_pct、memory_warn_bytes、cpu_alert 和 memory_alert。告警未配置或指标不可用时，对应告警字段为 null。资源日志以 source 区分 cpu 和 memory，同时保存触发时的指标与阈值。
+
+如果任务缺少 memory.current，执行器会尝试在 /sys/fs/cgroup/agentfuse/cgroup.subtree_control 启用 memory 控制器。该设置对本目录下的子任务持续生效。若仍不可用，未配置内存告警的任务继续运行，显式要求内存告警的任务则在启动负载前报错。
+
+运行 sudo python3 tests/resources_smoke.py 可验证负载升高与回落时的告警顺序、重复告警抑制和出站状态。测试使用本地计算和 48 MiB 临时内存映射。

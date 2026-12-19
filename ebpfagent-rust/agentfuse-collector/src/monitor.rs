@@ -29,8 +29,21 @@ fn append(path: &Path, row: &Value) -> io::Result<()> {
 }
 
 pub fn audit(id: &str, event: &str, source: &str, ok: bool, blocked: Option<bool>) {
+    record(id, event, source, ok, blocked, None);
+}
+pub fn record(
+    id: &str,
+    event: &str,
+    source: &str,
+    ok: bool,
+    blocked: Option<bool>,
+    metrics: Option<&Value>,
+) {
     let inode = fs::metadata(Path::new(BASE).join(id)).ok().map(|m| m.ino());
-    let row = json!({"ts_ms":now(),"task_id":id,"cgroup_inode":inode,"event":event,"source":source,"ok":ok,"blocked":blocked});
+    let mut row = json!({"ts_ms":now(),"task_id":id,"cgroup_inode":inode,"event":event,"source":source,"ok":ok,"blocked":blocked});
+    if let Some(v) = metrics {
+        row["resources"] = v.clone();
+    }
     if let Err(e) = append(&Path::new(STATE).join("events.jsonl"), &row) {
         eprintln!("audit write failed: {e}");
     }
@@ -157,13 +170,29 @@ fn recent(path: &Path, id: Option<&str>, limit: usize) -> Result<Vec<Value>> {
 
 fn display(rows: &[Value]) {
     println!(
-        "{:<20} {:<12} {:>8} {:>14} {:>12} {:>11} {:>10}",
-        "TASK", "STATE", "BLOCKED", "ALLOWED_B", "DROPPED_PKT", "LIMIT_B", "WINDOW_MS"
+        "{:<20} {:<12} {:>8} {:>14} {:>12} {:>11} {:>10} {:>7} {:>9} {:>7}",
+        "TASK",
+        "STATE",
+        "BLOCKED",
+        "ALLOWED_B",
+        "DROPPED_PKT",
+        "LIMIT_B",
+        "WINDOW_MS",
+        "CPU%",
+        "MEM_MiB",
+        "ALERT"
     );
     for r in rows {
+        let m = &r["resources"];
+        let alert = match (m["cpu_alert"] == true, m["memory_alert"] == true) {
+            (true, true) => "CPU+MEM",
+            (true, false) => "CPU",
+            (false, true) => "MEM",
+            _ => "-",
+        };
         let n = |k: &str| r[k].as_u64().map_or("-".into(), |v| v.to_string());
         println!(
-            "{:<20} {:<12} {:>8} {:>14} {:>12} {:>11} {:>10}",
+            "{:<20} {:<12} {:>8} {:>14} {:>12} {:>11} {:>10} {:>7} {:>9} {:>7}",
             r["task_id"].as_str().unwrap_or("-"),
             r["state"].as_str().unwrap_or("-"),
             r["blocked"]
@@ -172,7 +201,14 @@ fn display(rows: &[Value]) {
             n("allowed_bytes"),
             n("dropped_packets"),
             n("limit_bytes"),
-            n("window_ms")
+            n("window_ms"),
+            m["cpu_pct"]
+                .as_f64()
+                .map_or("-".into(), |v| format!("{v:.1}")),
+            m["memory_bytes"]
+                .as_u64()
+                .map_or("-".into(), |v| format!("{:.1}", v as f64 / 1048576.)),
+            alert
         );
     }
 }

@@ -7,6 +7,8 @@ mod control_endpoint;
 mod lifecycle;
 #[path = "../monitor.rs"]
 mod monitor;
+#[path = "../resources.rs"]
+mod resources;
 #[path = "../standby.rs"]
 mod standby;
 use aya::{
@@ -222,6 +224,7 @@ fn run(
     if let Some(value) = controller_uid {
         control_endpoint::validate_uid(value, uid)?;
     }
+    let mut resources = resources::Resources::prepare(cg)?;
     let mut bpf = Ebpf::load_file(&a[2])?;
     let mut block = Array::<_, u32>::try_from(bpf.take_map("BLOCK").context("BLOCK missing")?)?;
     let counts =
@@ -350,8 +353,9 @@ fn run(
                 json!({"event":"trip","task_id":a[1],"reason":"network_byte_budget","allowed_bytes":totals[0]})
             );
         }
+        let metrics = resources.update(&a[1], cg, clock.elapsed(), blocked || local_hold);
         if clock.elapsed() >= next_snapshot {
-            let row = json!({"cgroup_inode":identity.1,"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"local_hold":local_hold,"control_hold":controller.has_hold(),"blocked":blocked||local_hold,"shutdown_pending":shutdown_pending,"limit_bytes":budget,"window_ms":window,"standby_enabled":standby.is_some(),"leader_exited":leader_exit.is_some()});
+            let row = json!({"resources":metrics,"cgroup_inode":identity.1,"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"local_hold":local_hold,"control_hold":controller.has_hold(),"blocked":blocked||local_hold,"shutdown_pending":shutdown_pending,"limit_bytes":budget,"window_ms":window,"standby_enabled":standby.is_some(),"leader_exited":leader_exit.is_some()});
             if let Err(e) = monitor::publish(&a[1], row) {
                 eprintln!("snapshot failed: {e}");
             }
