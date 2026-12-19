@@ -100,3 +100,18 @@ SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgro
 | reason | process_exit、interrupted 或 sigterm |
 
 每批最多处理 256 条记录，随后重新检查退出通知和数据就绪状态。停止时未消费的记录、探针读取身份前的失败和下游接收失败不在 ring_drops 统计范围内。该值为零不能证明全程无丢失。
+
+## 监督程序异常退出后的资源处理
+
+每个新任务在 /run/agentfuse 下建立独立锁文件，监督程序在任务生命周期内持有排他锁。管理端点失联时，可通过本地文件检查状态。
+
+```bash
+sudo ./target/release/task inspect <任务ID>
+sudo ./target/release/task cleanup <任务ID>
+```
+
+inspect 返回监督锁占用状态 supervisor_lock_held、任务及后代存活状态 populated、冻结状态 frozen 和清理前置条件 cleanup_eligible。journal_blocked 与 journal_frozen 仅表示最后保存的记录，无法证明当前内核防护仍在生效。
+
+cleanup 取得排他锁并核验任务 ID、系统启动标识及 cgroup 设备号和 inode。尚有进程、冻结未解除或身份不一致时拒绝清理。仅移除已知控制端点、空目录和锁文件，保留审计日志，不复用任务 ID。旧版本缺少锁文件或启动中断导致日志缺失时，不支持自动清理。检查与清理均要求 root 权限。
+
+监督程序异常退出可能解除网络保护。此功能用于回收遗留资源，不会自动重挂探针、解冻或终止任务。运行 sudo python3 tests/orphan_smoke.py 可使用独立的短时 sleep 任务复现监督程序强制退出，检查拒绝提前清理、任务结束后回收及日志保留。

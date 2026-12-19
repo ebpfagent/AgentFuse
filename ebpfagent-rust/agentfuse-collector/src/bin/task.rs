@@ -3,6 +3,8 @@ use anyhow::{bail, Context, Result};
 mod control;
 #[path = "../control_endpoint.rs"]
 mod control_endpoint;
+#[path = "../lifecycle.rs"]
+mod lifecycle;
 use aya::{
     maps::{Array, MapData, PerCpuArray},
     programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType},
@@ -142,6 +144,12 @@ fn main() -> Result<()> {
     if a.len() < 2 || !valid_id(&a[1]) {
         bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor")
     }
+    if matches!(a[0].as_str(), "inspect" | "cleanup") {
+        if a.len() != 2 {
+            bail!("usage: task inspect|cleanup ID");
+        }
+        return lifecycle::inspect(&a[1], a[0] == "cleanup");
+    }
     let socket = PathBuf::from(RUN).join(format!("{}.sock", a[1]));
     if a[0] != "run" {
         if !["status", "trip", "resume", "shutdown"].contains(&a[0].as_str()) {
@@ -173,10 +181,18 @@ fn main() -> Result<()> {
     fs::create_dir_all(RUN)?;
     fs::set_permissions(RUN, fs::Permissions::from_mode(0o700))?;
     let cg = PathBuf::from(BASE).join(&a[1]);
-    fs::create_dir(&cg).context("task ID already exists; inspect it before reuse")?;
+    let _lease = lifecycle::acquire(&a[1])?;
+    if let Err(e) = fs::create_dir(&cg) {
+        lifecycle::release(&a[1])?;
+        return Err(e).context("task ID already exists; inspect it before reuse");
+    }
     let result = run(&a, &cg, &socket, budget, window, uid, gid);
     // 仅清理本次创建的空 cgroup；仍有成员的 cgroup 保留。
-    let _ = fs::remove_dir(&cg);
+    match fs::remove_dir(&cg) {
+        Ok(()) => lifecycle::release(&a[1])?,
+        Err(e) if result.is_ok() => return Err(e).context("failed to remove task cgroup"),
+        Err(e) => eprintln!("task resources retained: {e}"),
+    }
     result
 }
 fn run(
