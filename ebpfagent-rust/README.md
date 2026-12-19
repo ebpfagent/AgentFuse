@@ -85,3 +85,18 @@ SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgro
 ## 进程事件身份
 
 事件采集器使用进程创建时间区分 PID 实例，通过 pidfd 确认进程退出并执行信号动作。Go 字段定义及接入规则见 [进程事件协议 v2](PROCESS_EVENTS.md)。该协议与 task 控制协议独立。
+
+## 采集器运行统计
+
+进程退出、Ctrl+C 或 SIGTERM 触发正常停止时，采集器向标准错误流输出一条 collector_summary。使用 stream_id 关联同次运行的标准输出。统计字段不进入 Go 事件流。
+
+| 字段 | 统计范围 |
+|---|---|
+| emitted | 已输出的 process_event 数量，不含告警及退出通知 |
+| ring_drops | 各 CPU 上内核环形缓冲区写入失败次数之和 |
+| invalid_frames | 用户态拒绝的长度异常记录数 |
+| identity_rejected | TGID 或创建时间校验未通过的记录数 |
+| after_exit | 读取时已确认目标退出而跳过的记录数 |
+| reason | process_exit、interrupted 或 sigterm |
+
+每批最多处理 256 条记录，随后重新检查退出通知和数据就绪状态。停止时未消费的记录、探针读取身份前的失败和下游接收失败不在 ring_drops 统计范围内。该值为零不能证明全程无丢失。

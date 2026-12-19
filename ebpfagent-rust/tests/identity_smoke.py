@@ -58,6 +58,16 @@ def main():
             assert any(e['event_type']=='write_enter' and e['event_monotonic_ns']>thread_exit[0]['event_monotonic_ns'] for e in events)
             assert exits[0]['source']=='pidfd' and exits[0]['process_start_boottime_ns']==next(iter(keys))[2]
             assert all(e['cgroup_id']>0 for e in events)
+            errors.seek(0)
+            diagnostics = [json.loads(line) for line in errors if line.startswith('{')]
+            summaries = [d for d in diagnostics if d.get('event') == 'collector_summary']
+            assert len(summaries) == 1
+            summary = summaries[0]
+            assert summary['reason'] == 'process_exit' and summary['stream_id'] == exits[0]['stream_id']
+            assert summary['emitted'] == len(events)
+            assert summary['invalid_frames'] == summary['identity_rejected'] == 0
+            assert summary['ring_drops'] == 0, summary
+            print(json.dumps(summary), flush=True)
             print('PASS process_identity',flush=True)
         except BaseException:
             errors.seek(0);print(errors.read(),file=sys.stderr);raise

@@ -142,6 +142,10 @@ async fn main() -> Result<()> {
         bail!("target exited during probe attachment");
     }
 
+    let drops = aya::maps::PerCpuArray::<_, u64>::try_from(
+        bpf.take_map("RING_DROPS")
+            .context("RING_DROPS missing; rebuild eBPF object")?,
+    )?;
     let events_map = bpf
         .take_map("EVENTS")
         .ok_or_else(|| anyhow!("EVENTS ring buffer not found"))?;
@@ -175,12 +179,21 @@ async fn main() -> Result<()> {
         serde_json::json!({"event":"collector_ready","tgid":cli.pid,"process_start_ticks":process.start_ticks,"stream_id":stream_id})
     );
     let mut observed_start = None;
+    let mut invalid_frames = 0u64;
+    let mut identity_rejected = 0u64;
+    let mut after_exit = 0u64;
+    let mut terminated = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut reason = "interrupted";
     let mut sequence = 0u64;
     loop {
         tokio::select! {
+            _ = terminated.recv() => {
+                reason = "sigterm";
+                break;
+            }
             _ = lifetime.tick() => {
                 if process.exited()? {
-                    target_pids.remove(&cli.pid)?;
+                    reason = "process_exit";
                     if let Some(start) = observed_start { policy.retire(cli.pid, start); }
                     println!("{}", serde_json::json!({"schema_version":2,"kind":"process_exit","stream_id":stream_id,"boot_id":process.boot_id,"tgid":cli.pid,"process_start_boottime_ns":observed_start,"process_start_ticks":process.start_ticks,"source":"pidfd","timestamp_source":"userspace_observation"}));
                     break;
@@ -193,10 +206,15 @@ async fn main() -> Result<()> {
             readiness = async_ring.readable_mut() => {
                 let mut guard = readiness?;
                 let ring = guard.get_inner_mut();
-                while let Some(raw) = ring.next() {
-                    let Some(event) = decode_event(&raw) else { continue };
-                    if process.exited()? { continue; }
-                    if event.tgid != cli.pid || event.process_start_boottime_ns == 0 || event.process_start_boottime_ns / (1_000_000_000 / process.ticks_per_second) != process.start_ticks { continue; }
+                // 限制单次读取量，持续写入时仍能处理退出通知。
+                for _ in 0..256 {
+                    let Some(raw) = ring.next() else {
+                        guard.clear_ready();
+                        break;
+                    };
+                    let Some(event) = decode_event(&raw) else { invalid_frames += 1; continue };
+                    if process.exited()? { after_exit += 1; continue; }
+                    if event.tgid != cli.pid || event.process_start_boottime_ns == 0 || event.process_start_boottime_ns / (1_000_000_000 / process.ticks_per_second) != process.start_ticks { identity_rejected += 1; continue; }
                     if observed_start.is_some_and(|start| start != event.process_start_boottime_ns) { bail!("process identity changed; refusing mixed instances"); }
                     observed_start = Some(event.process_start_boottime_ns);
                     sequence += 1;
@@ -227,11 +245,24 @@ async fn main() -> Result<()> {
                         apply_action(cli.action, &process)?;
                     }
                 }
-                guard.clear_ready();
             }
         }
     }
 
+    target_pids.remove(&cli.pid)?;
+    let ring_drops = drops
+        .get(&0, 0)?
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event":"collector_summary", "stream_id":stream_id, "reason": reason,
+            "emitted":sequence, "ring_drops":ring_drops, "invalid_frames":invalid_frames,
+            "identity_rejected":identity_rejected, "after_exit":after_exit
+        })
+    );
     Ok(())
 }
 

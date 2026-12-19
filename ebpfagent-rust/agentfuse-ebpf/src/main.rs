@@ -77,6 +77,22 @@ struct SockAddrIn {
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(512 * 1024, 0);
 
+// 每个 CPU 单独记录写入失败，避免共享计数器竞争。
+#[map]
+static RING_DROPS: aya_ebpf::maps::PerCpuArray<u64> =
+    aya_ebpf::maps::PerCpuArray::with_max_entries(1, 0);
+
+#[inline(always)]
+fn publish(event: &AgentFuseEvent) {
+    if EVENTS.output(event, 0).is_err() {
+        if let Some(count) = RING_DROPS.get_ptr_mut(0) {
+            unsafe {
+                *count = (*count).wrapping_add(1);
+            }
+        }
+    }
+}
+
 // 用户态在启动时写入需要监控的 TGID。未列入该表的进程不会产生事件。
 #[map]
 static TARGET_PIDS: HashMap<u32, u64> = HashMap::with_max_entries(64, 0);
@@ -127,7 +143,7 @@ pub fn agentfuse_tp_exit(ctx: TracePointContext) -> u32 {
 fn emit_simple(_ctx: TracePointContext, event_type: u32) -> u32 {
     if let Some(event) = base_event(event_type) {
         // 此处输出线程退出；整个线程组的结束由用户态 pidfd 确认。
-        let _ = EVENTS.output(&event, 0);
+        publish(&event);
     }
     0
 }
@@ -143,7 +159,7 @@ fn handle_write(ctx: TracePointContext, event_type: u32) -> Result<u32, i64> {
     let count_raw: u64 = unsafe { ctx.read_at(ARG2_OFF)? };
     event.fd = fd_raw as i32;
     event.bytes = count_raw;
-    let _ = EVENTS.output(&event, 0);
+    publish(&event);
     Ok(0)
 }
 
@@ -162,7 +178,7 @@ fn handle_sendto(ctx: TracePointContext) -> Result<u32, i64> {
     event.fd = fd_raw as i32;
     event.bytes = len_raw;
     read_sockaddr(sockaddr_raw, addr_len_raw, &mut event);
-    let _ = EVENTS.output(&event, 0);
+    publish(&event);
     Ok(0)
 }
 
@@ -180,7 +196,7 @@ fn handle_connect(ctx: TracePointContext) -> Result<u32, i64> {
     read_sockaddr(sockaddr_raw, addr_len_raw, &mut event);
 
     if event.sockaddr_family == AF_INET {
-        let _ = EVENTS.output(&event, 0);
+        publish(&event);
     }
     Ok(0)
 }
