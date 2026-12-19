@@ -1,6 +1,12 @@
 use anyhow::{bail, Context, Result};
 #[path = "../control.rs"]
 mod control;
+#[path = "../control_endpoint.rs"]
+mod control_endpoint;
+#[path = "../lifecycle.rs"]
+mod lifecycle;
+#[path = "../standby.rs"]
+mod standby;
 use aya::{
     maps::{Array, MapData, PerCpuArray},
     programs::{CgroupAttachMode, CgroupSkb, CgroupSkbAttachType},
@@ -25,6 +31,25 @@ use std::{
 const BASE: &str = "/sys/fs/cgroup/agentfuse";
 const RUN: &str = "/run/agentfuse";
 const STATE: &str = "/var/lib/agentfuse";
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn request_stop(_: libc::c_int) {
+    // 信号处理函数仅设置原子标志；清理在主循环中执行。
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+fn install_stop_handlers() -> Result<()> {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = request_stop as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+    }
+    Ok(())
+}
 
 struct Kernel<'a> {
     map: &'a mut Array<MapData, u32>,
@@ -82,23 +107,6 @@ impl control::Backend for Kernel<'_> {
     }
 }
 
-fn root_peer(s: &UnixStream) -> Result<()> {
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 || cred.uid != 0 {
-        bail!("control peer must be root")
-    }
-    Ok(())
-}
 // Polling windows are approximate: bytes observed at a boundary are checked
 // before reset, so a burst cannot disappear between two samples.
 struct Budget {
@@ -138,6 +146,12 @@ fn main() -> Result<()> {
     if a.len() < 2 || !valid_id(&a[1]) {
         bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor")
     }
+    if matches!(a[0].as_str(), "inspect" | "cleanup") {
+        if a.len() != 2 {
+            bail!("usage: task inspect|cleanup ID");
+        }
+        return lifecycle::inspect(&a[1], a[0] == "cleanup");
+    }
     let socket = PathBuf::from(RUN).join(format!("{}.sock", a[1]));
     if a[0] != "run" {
         if !["status", "trip", "resume", "shutdown"].contains(&a[0].as_str()) {
@@ -169,10 +183,18 @@ fn main() -> Result<()> {
     fs::create_dir_all(RUN)?;
     fs::set_permissions(RUN, fs::Permissions::from_mode(0o700))?;
     let cg = PathBuf::from(BASE).join(&a[1]);
-    fs::create_dir(&cg).context("task ID already exists; inspect it before reuse")?;
+    let _lease = lifecycle::acquire(&a[1])?;
+    if let Err(e) = fs::create_dir(&cg) {
+        lifecycle::release(&a[1])?;
+        return Err(e).context("task ID already exists; inspect it before reuse");
+    }
     let result = run(&a, &cg, &socket, budget, window, uid, gid);
     // 仅清理本次创建的空 cgroup；仍有成员的 cgroup 保留。
-    let _ = fs::remove_dir(&cg);
+    match fs::remove_dir(&cg) {
+        Ok(()) => lifecycle::release(&a[1])?,
+        Err(e) if result.is_ok() => return Err(e).context("failed to remove task cgroup"),
+        Err(e) => eprintln!("task resources retained: {e}"),
+    }
     result
 }
 fn run(
@@ -184,6 +206,13 @@ fn run(
     uid: u32,
     gid: u32,
 ) -> Result<()> {
+    let controller_uid = std::env::var("AGENTFUSE_CONTROL_UID")
+        .ok()
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    if let Some(value) = controller_uid {
+        control_endpoint::validate_uid(value, uid)?;
+    }
     let mut bpf = Ebpf::load_file(&a[2])?;
     let mut block = Array::<_, u32>::try_from(bpf.take_map("BLOCK").context("BLOCK missing")?)?;
     let counts =
@@ -218,11 +247,24 @@ fn run(
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     let _socket_guard = SocketGuard(socket.clone());
     listener.set_nonblocking(true)?;
+    let endpoint = controller_uid
+        .map(|value| control_endpoint::Endpoint::create(&a[1], value))
+        .transpose()?;
+    let binding_info = json!({"target":a[1],"task_uid":uid,"cgroup":cg,"cgroup_device":identity.0,"cgroup_inode":identity.1,"control_socket":endpoint.as_ref().map(|e|e.path.to_string_lossy().to_string()),"control_uid":controller_uid,"control_peer_uid":0,"control_version":2});
+    eprintln!("{}", json!({"event":"task_binding","binding":binding_info}));
     let procs = OpenOptions::new()
         .write(true)
         .open(cg.join("cgroup.procs"))?;
     let fd = procs.as_raw_fd();
+    install_stop_handlers()?;
+    let standby = match std::env::var("AGENTFUSE_STANDBY").as_deref() {
+        Ok("1") => Some(standby::Standby::start(&a[1], cg, &mut block)?),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => bail!("AGENTFUSE_STANDBY must be 0 or 1"),
+    };
     let mut cmd = Command::new(&a[8]);
+    // 独立进程组避免终端 Ctrl+C 同时中断被保护任务。
+    cmd.process_group(0);
     cmd.args(&a[9..]);
     // 子进程在 exec 前加入任务 cgroup，使后续新建 socket 归属该任务。
     // pre_exec 中仅使用 async-signal-safe 系统调用。
@@ -241,7 +283,15 @@ fn run(
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(guard) = standby {
+                guard.finish()?;
+            }
+            return Err(e.into());
+        }
+    };
     let mut local_hold = false;
     let clock = Instant::now();
     let mut meter = Budget {
@@ -251,6 +301,7 @@ fn run(
         limit: budget,
     };
     let mut leader_exit = None;
+    let mut shutdown_pending = false;
     eprintln!(
         "task {} started pid={} (stdout/stderr belong to child)",
         a[1],
@@ -259,6 +310,16 @@ fn run(
     loop {
         if leader_exit.is_none() {
             leader_exit = child.try_wait()?;
+        }
+        if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) && !shutdown_pending {
+            shutdown_pending = true;
+            eprintln!(
+                "{}",
+                json!({"event":"shutdown_deferred","task_id":a[1],"reason":"waiting_for_task_exit"})
+            );
+        }
+        if shutdown_pending && leader_exit.is_some() && !populated(cg)? {
+            break;
         }
         let mut totals = [0u64; 4];
         for (i, total) in totals.iter_mut().enumerate() {
@@ -276,9 +337,22 @@ fn run(
                 json!({"event":"trip","task_id":a[1],"reason":"network_byte_budget","allowed_bytes":totals[0]})
             );
         }
-        match listener.accept() {
-            Ok((mut s, _)) => {
-                if root_peer(&s).is_err() {
+        let accepted = match listener.accept() {
+            Ok((s, _)) => Ok((s, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => match &endpoint {
+                Some(ep) => ep.listener.accept().map(|(s, _)| (s, true)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match accepted {
+            Ok((mut s, delegated)) => {
+                let expected_uid = if delegated {
+                    endpoint.as_ref().expect("delegated endpoint").uid
+                } else {
+                    0
+                };
+                if control_endpoint::peer_uid(&s).ok() != Some(expected_uid) {
                     continue;
                 }
                 s.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -311,6 +385,10 @@ fn run(
                     }
                     continue;
                 }
+                // 授权控制入口仅接受 JSON，不能操作本地管理命令。
+                if delegated {
+                    continue;
+                }
                 let result: Result<()> = match op {
                     "trip" => block
                         .set(0, 1, 0)
@@ -336,23 +414,28 @@ fn run(
                     }
                     _ => Err(anyhow::anyhow!("unknown command")),
                 };
-                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"blocked":block.get(&0,0)?!=0,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
+                let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"standby_enabled":standby.is_some(),"binding":binding_info,"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
                 let _ = writeln!(s, "{reply}");
                 if op == "shutdown" && !populated(cg)? {
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(e.into()),
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    if let Some(guard) = standby {
+        guard.finish()?;
+    }
     Ok(())
 }
 fn populated(cg: &Path) -> Result<bool> {
-    Ok(fs::read_to_string(cg.join("cgroup.events"))?
-        .lines()
-        .any(|l| l == "populated 1"))
+    lifecycle::flag(&fs::read_to_string(cg.join("cgroup.events"))?, "populated")
 }
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {
