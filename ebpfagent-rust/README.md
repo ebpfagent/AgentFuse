@@ -125,3 +125,25 @@ cleanup 取得排他锁并核验任务 ID、系统启动标识及 cgroup 设备�
 接管期间管理接口及 Go 控制服务不可用。备用进程不主动解冻、不放行，也不重启原任务。冻结或长期运行的任务需管理员处理。任务结束后可执行 task cleanup ID 回收遗留资源。该机制不覆盖两个监督进程同时退出、主程序卡死或主机重启。
 
 在 Rust 工程目录执行 sudo python3 tests/standby_smoke.py。测试使用有限时长的本地 UDP 发送任务，依次验证联网状态下故障接管、已阻断状态下故障接管和正常退出。管理进程只对本次启动的测试监督程序注入故障。
+
+## 任务监控与审计
+
+在执行器所在的主机上，以管理员权限查看任务。以下命令在 Rust 工程目录运行。
+
+~~~sh
+sudo target/release/task list
+sudo target/release/task list --json
+sudo target/release/task watch
+sudo target/release/task logs
+sudo target/release/task logs demo
+~~~
+
+将 demo 换成任务 ID。交互终端每秒刷新一次，输入 R 回车立即刷新，输入 Q 回车退出。输出重定向时只打印一次。退出看板不会停止任务。
+
+ALLOWED_B 和 DROPPED_PKT 分别为任务启动以来放行的字节数和丢弃的包数。LIMIT_B 是每个 WINDOW_MS 时间窗口的字节预算。判断当前出站限制时查看 BLOCKED，冻结状态可与网络限制同时存在。JSON 输出中的 local_hold 和 control_hold 分别表示本地限制与控制端限制。
+
+监督进程每 500 毫秒更新一次快照。任务锁已释放、快照缺失、所属 cgroup 不匹配或快照超过 2.5 秒未更新时，列表显示 unavailable，缺失的计数用短横线表示。standby 表示任务锁仍被占用且存在备用进程写入的阻断标记。empty 表示任务组已空，draining 表示监督进程正在等待任务结束。
+
+审计文件位于 /var/lib/agentfuse/events.jsonl，每行记录一次操作。ts_ms 为 Unix 毫秒时间戳，source 标识操作来源，ok 表示操作结果，blocked 表示操作后的出站限制状态。多动作控制请求共用整次请求的结果与最终网络状态。日志不保存命令原文。查询只扫描文件末尾 256 KiB，logs 最多返回 50 条匹配记录，watch 显示最近 6 条。日志写入失败时监督进程向标准错误输出告警，继续执行网络策略。长期运行时需配置日志轮转。
+
+运行 sudo python3 tests/monitor_smoke.py 可核对本地与控制协议触发的熔断、恢复、快照清理和审计顺序。

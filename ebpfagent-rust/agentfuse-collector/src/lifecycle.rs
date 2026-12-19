@@ -138,7 +138,7 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
             fs::remove_file(&marker)?;
         }
         fs::remove_dir(&cg)?;
-        fs::remove_file(lock_path(id))?;
+        release(id)?;
         report["cleaned"] = json!(true);
         report["cleanup_eligible"] = json!(false);
     }
@@ -147,6 +147,9 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
 }
 
 pub fn release(id: &str) -> Result<()> {
+    for suffix in ["snapshot", "snapshot.tmp"] {
+        let _ = fs::remove_file(Path::new(RUN).join(format!("{id}.{suffix}")));
+    }
     fs::remove_file(lock_path(id))?;
     Ok(())
 }
