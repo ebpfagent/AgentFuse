@@ -64,6 +64,7 @@ def main():
             assert len(summaries) == 1
             summary = summaries[0]
             assert summary['reason'] == 'process_exit' and summary['stream_id'] == exits[0]['stream_id']
+            assert summary['target_hits'] >= summary['start_reads'] >= summary['start_matches'] >= len(events)
             assert summary['emitted'] == len(events)
             assert summary['invalid_frames'] == summary['identity_rejected'] == 0
             assert summary['ring_drops'] == 0, summary

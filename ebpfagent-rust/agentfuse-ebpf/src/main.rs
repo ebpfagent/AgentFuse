@@ -3,8 +3,8 @@
 
 use aya_ebpf::{
     helpers::{
-        bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
-        bpf_get_current_task, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
+        bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_task,
+        bpf_get_ns_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     },
     macros::{map, tracepoint},
     maps::{Array, HashMap, RingBuf},
@@ -80,7 +80,16 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(512 * 1024, 0);
 // 每个 CPU 单独记录写入失败，避免共享计数器竞争。
 #[map]
 static RING_DROPS: aya_ebpf::maps::PerCpuArray<u64> =
-    aya_ebpf::maps::PerCpuArray::with_max_entries(1, 0);
+    aya_ebpf::maps::PerCpuArray::with_max_entries(4, 0);
+
+#[inline(always)]
+fn count_stage(index: u32) {
+    if let Some(value) = RING_DROPS.get_ptr_mut(index) {
+        unsafe {
+            *value = (*value).wrapping_add(1);
+        }
+    }
+}
 
 #[inline(always)]
 fn publish(event: &AgentFuseEvent) {
@@ -98,7 +107,7 @@ fn publish(event: &AgentFuseEvent) {
 static TARGET_PIDS: HashMap<u32, u64> = HashMap::with_max_entries(64, 0);
 // group_leader、start_boottime 偏移和每个时钟刻度的纳秒数由用户态写入。
 #[map]
-static IDENTITY_CONFIG: Array<u64> = Array::with_max_entries(3, 0);
+static IDENTITY_CONFIG: Array<u64> = Array::with_max_entries(5, 0);
 
 #[used]
 #[no_mangle]
@@ -219,11 +228,23 @@ fn read_sockaddr(raw: u64, len: u64, event: &mut AgentFuseEvent) {
 
 #[inline(always)]
 fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
-    let pid_tgid = bpf_get_current_pid_tgid();
-    let pid = pid_tgid as u32;
-    let tgid = (pid_tgid >> 32) as u32;
-
+    // /proc 和 pidfd 使用采集器所在 PID 命名空间的编号。
+    let mut ns = aya_ebpf::bindings::bpf_pidns_info { pid: 0, tgid: 0 };
+    let rc = unsafe {
+        bpf_get_ns_current_pid_tgid(
+            *IDENTITY_CONFIG.get(3)?,
+            *IDENTITY_CONFIG.get(4)?,
+            &mut ns,
+            core::mem::size_of::<aya_ebpf::bindings::bpf_pidns_info>() as u32,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let pid = ns.pid;
+    let tgid = ns.tgid;
     let expected_ticks = *unsafe { TARGET_PIDS.get(&tgid) }?;
+    count_stage(1);
     let leader_offset = *IDENTITY_CONFIG.get(0)?;
     let start_offset = *IDENTITY_CONFIG.get(1)?;
     let tick_ns = *IDENTITY_CONFIG.get(2)?;
@@ -236,10 +257,12 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
         return None;
     }
     let start: u64 = unsafe { bpf_probe_read_kernel((leader + start_offset) as *const u64).ok()? };
+    count_stage(2);
     if start == 0 || start / tick_ns != expected_ticks {
         return None;
     }
 
+    count_stage(3);
     let mut event = AgentFuseEvent::zeroed(event_type);
     event.pid = pid;
     event.tgid = tgid;

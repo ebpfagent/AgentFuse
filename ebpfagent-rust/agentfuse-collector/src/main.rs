@@ -107,6 +107,15 @@ async fn main() -> Result<()> {
     identity_config.set(1, layout.1 as u64, 0)?;
     identity_config.set(2, 1_000_000_000 / process.ticks_per_second, 0)?;
 
+    use std::os::unix::fs::MetadataExt;
+    let ns = std::fs::metadata("/proc/self/ns/pid")?;
+    let target_ns = std::fs::metadata(format!("/proc/{}/ns/pid", cli.pid))?;
+    if (ns.dev(), ns.ino()) != (target_ns.dev(), target_ns.ino()) {
+        bail!("collector and target must share a PID namespace");
+    }
+    identity_config.set(3, ns.dev(), 0)?;
+    identity_config.set(4, ns.ino(), 0)?;
+
     bind_tracepoint(
         &mut bpf,
         "agentfuse_tp_connect",
@@ -176,7 +185,7 @@ async fn main() -> Result<()> {
         .to_string();
     eprintln!(
         "{}",
-        serde_json::json!({"event":"collector_ready","tgid":cli.pid,"process_start_ticks":process.start_ticks,"stream_id":stream_id})
+        serde_json::json!({"event":"collector_ready","pid_namespace":ns.ino(),"tgid":cli.pid,"process_start_ticks":process.start_ticks,"stream_id":stream_id})
     );
     let mut observed_start = None;
     let mut invalid_frames = 0u64;
@@ -250,15 +259,18 @@ async fn main() -> Result<()> {
     }
 
     target_pids.remove(&cli.pid)?;
-    let ring_drops = drops
-        .get(&0, 0)?
-        .iter()
-        .copied()
-        .fold(0u64, u64::saturating_add);
+    let total = |index: u32| -> Result<u64> {
+        Ok(drops
+            .get(&index, 0)?
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add))
+    };
+    let ring_drops = total(0)?;
     eprintln!(
         "{}",
         serde_json::json!({
-            "event":"collector_summary", "stream_id":stream_id, "reason": reason,
+            "event":"collector_summary","target_hits":total(1)?,"start_reads":total(2)?,"start_matches":total(3)?, "stream_id":stream_id, "reason": reason,
             "emitted":sequence, "ring_drops":ring_drops, "invalid_frames":invalid_frames,
             "identity_rejected":identity_rejected, "after_exit":after_exit
         })
