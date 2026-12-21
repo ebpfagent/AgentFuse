@@ -191,3 +191,18 @@ sudo env AGENTFUSE_CPU_MAX_PCT=50 AGENTFUSE_MEM_MAX_MIB=256 AGENTFUSE_PIDS_MAX=3
 通过 task list --json 查看 resources.limits。每 500 毫秒采样一次，监督程序正常退出前再读取一次。未配置或不可读的计数显示为 null。task logs 的 cpu_throttled、memory_limit、oom_kill、pids_denied 分别记录限速周期、内存触限、组内进程被 OOM 终止和创建被拒。resources.delta 为本次新增计数。内存触限与 OOM 终止分别计数，单凭 oom_kill 无法判断是否由本任务上限引起。
 
 运行 sudo python3 tests/limits_smoke.py 核对三项内核配置、CPU 限速和进程创建被拒的审计记录。测试不主动触发 OOM。
+
+### 任务运行摘要
+
+主进程退出且任务组首次清空后，监督程序将本次运行的统计结果追加到 /var/lib/agentfuse/history.jsonl。实时快照清理后仍可按任务 ID 查询。命令默认扫描文件末尾 256 KiB，按写入顺序返回最近 50 条匹配记录，每行一个 JSON 对象。
+
+~~~sh
+sudo target/release/task history
+sudo target/release/task history demo
+~~~
+
+结合 boot_id、cgroup_inode 和 started_ms 区分同名任务。duration_ms 使用单调时钟，覆盖主进程退出后仍在运行的子进程。leader_exit_code 和 leader_signal 仅描述主进程。allowed_bytes、dropped_bytes 和对应的包计数统计整个任务组的出站流量。
+
+cpu_usage_usec 是累计 CPU 时间。sampled_cpu_peak_pct 与 sampled_memory_peak_bytes 来自周期采样，短时峰值可能落在采样间隔内。memory_peak_bytes 来自内核 memory.peak。无法取得的指标为 null。limits 保存配置的上限及最终触限计数。
+
+监督程序异常退出可能导致摘要缺失。文件写入失败时向标准错误输出告警。运行 sudo python3 tests/history_smoke.py 可验证主进程提前退出后的子进程流量统计及摘要去重。测试中的主进程按设计返回 7。

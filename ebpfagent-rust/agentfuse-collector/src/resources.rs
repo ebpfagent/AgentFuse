@@ -24,7 +24,7 @@ pub(super) fn setting(key: &str, scale: u64) -> Result<Option<u64>> {
     threshold(value, scale).with_context(|| format!("invalid {key}"))
 }
 
-fn usage(stat: &str) -> Option<u64> {
+pub(super) fn usage(stat: &str) -> Option<u64> {
     stat.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         if fields.next()? != "usage_usec" {
@@ -126,6 +126,9 @@ impl Resources {
         Some(counter?.checked_sub(before)? as f64 * 100.0 / elapsed as f64)
     }
 
+    pub fn snapshot(&self) -> &Value {
+        &self.snapshot
+    }
     pub fn update(&mut self, id: &str, cg: &Path, t: Duration, blocked: bool) -> &Value {
         if t < self.next {
             return &self.snapshot;

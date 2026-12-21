@@ -9,14 +9,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
 
-fn append(path: &Path, row: &Value) -> io::Result<()> {
+pub(super) fn append(path: &Path, row: &Value) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(row)?;
     bytes.push(b'\n');
     let mut file = OpenOptions::new()
@@ -218,6 +218,13 @@ pub fn cli(args: &[String]) -> Result<()> {
     let path = Path::new(STATE).join("events.jsonl");
     let arg = args.get(1).map(String::as_str);
     ensure!(args.len() <= 2, "too many arguments");
+    if args[0] == "history" {
+        ensure!(arg.is_none_or(valid_id), "usage: task history [ID]");
+        for row in recent(&Path::new(STATE).join("history.jsonl"), arg, 50)? {
+            println!("{row}")
+        }
+        return Ok(());
+    }
     if args[0] == "logs" {
         ensure!(arg.is_none_or(valid_id), "usage: task logs [ID]");
         for r in recent(&path, arg, 50)? {
