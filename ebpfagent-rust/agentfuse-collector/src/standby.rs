@@ -33,6 +33,7 @@ impl Standby {
                 }
                 let marker = Path::new(RUN).join(format!("{id}.standby"));
                 let _ = fs::write(&marker, b"blocked\n");
+                super::monitor::audit(id, "trip", "standby", true, Some(true));
                 while !matches!(populated(cg), Ok(false)) {
                     std::thread::sleep(Duration::from_millis(100));
                 }

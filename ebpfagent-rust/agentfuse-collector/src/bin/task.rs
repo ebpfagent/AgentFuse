@@ -3,8 +3,16 @@ use anyhow::{bail, Context, Result};
 mod control;
 #[path = "../control_endpoint.rs"]
 mod control_endpoint;
+#[path = "../history.rs"]
+mod history;
 #[path = "../lifecycle.rs"]
 mod lifecycle;
+#[path = "../limits.rs"]
+mod limits;
+#[path = "../monitor.rs"]
+mod monitor;
+#[path = "../resources.rs"]
+mod resources;
 #[path = "../standby.rs"]
 mod standby;
 use aya::{
@@ -136,6 +144,12 @@ fn valid_id(s: &str) -> bool {
 }
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        a.first().map(String::as_str),
+        Some("list" | "watch" | "logs" | "history")
+    ) {
+        return monitor::cli(&a);
+    }
     if a.first().map(String::as_str) == Some("doctor") {
         println!(
             "{}",
@@ -144,7 +158,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if a.len() < 2 || !valid_id(&a[1]) {
-        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor")
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task list [--json] | task watch | task logs [ID] | task history [ID]")
     }
     if matches!(a[0].as_str(), "inspect" | "cleanup") {
         if a.len() != 2 {
@@ -189,6 +203,7 @@ fn main() -> Result<()> {
         return Err(e).context("task ID already exists; inspect it before reuse");
     }
     let result = run(&a, &cg, &socket, budget, window, uid, gid);
+    monitor::audit(&a[1], "supervisor_exit", "lifecycle", result.is_ok(), None);
     // 仅清理本次创建的空 cgroup；仍有成员的 cgroup 保留。
     match fs::remove_dir(&cg) {
         Ok(()) => lifecycle::release(&a[1])?,
@@ -213,6 +228,7 @@ fn run(
     if let Some(value) = controller_uid {
         control_endpoint::validate_uid(value, uid)?;
     }
+    let mut resources = resources::Resources::prepare(cg)?;
     let mut bpf = Ebpf::load_file(&a[2])?;
     let mut block = Array::<_, u32>::try_from(bpf.take_map("BLOCK").context("BLOCK missing")?)?;
     let counts =
@@ -300,6 +316,19 @@ fn run(
         window: Duration::from_millis(window),
         limit: budget,
     };
+    monitor::audit(&a[1], "start", "lifecycle", true, Some(false));
+    let mut history = history::Run::start();
+    let mut next_snapshot = Duration::ZERO;
+    let read_totals = || -> Result<[u64; 4]> {
+        let mut totals = [0u64; 4];
+        for (i, total) in totals.iter_mut().enumerate() {
+            *total = counts
+                .get(&(i as u32), 0)?
+                .iter()
+                .fold(0u64, |s, v| s.saturating_add(*v));
+        }
+        Ok(totals)
+    };
     let mut leader_exit = None;
     let mut shutdown_pending = false;
     eprintln!(
@@ -318,24 +347,46 @@ fn run(
                 json!({"event":"shutdown_deferred","task_id":a[1],"reason":"waiting_for_task_exit"})
             );
         }
-        if shutdown_pending && leader_exit.is_some() && !populated(cg)? {
+        let completed = if history.pending() && leader_exit.is_some() && !populated(cg)? {
+            leader_exit
+        } else {
+            None
+        };
+        if !history.pending() && shutdown_pending && !populated(cg)? {
             break;
         }
-        let mut totals = [0u64; 4];
-        for (i, total) in totals.iter_mut().enumerate() {
-            *total = counts
-                .get(&(i as u32), 0)?
-                .iter()
-                .fold(0u64, |s, v| s.saturating_add(*v));
-        }
+        let totals = read_totals()?;
         let blocked = block.get(&0, 0)? != 0;
         if !blocked && meter.exceeded(totals[0], clock.elapsed()) {
             block.set(0, 1, 0)?;
             local_hold = true;
+            monitor::audit(&a[1], "trip", "network_byte_budget", true, Some(true));
+            next_snapshot = Duration::ZERO;
             eprintln!(
                 "{}",
                 json!({"event":"trip","task_id":a[1],"reason":"network_byte_budget","allowed_bytes":totals[0]})
             );
+        }
+        let metrics = resources.update(&a[1], cg, clock.elapsed(), blocked || local_hold);
+        if history.pending() {
+            history.observe(metrics);
+        }
+        if let Some(status) = completed {
+            let limits = resources
+                .limits
+                .sample(&a[1], cg, Some(blocked || local_hold));
+            history.finish(cg, status, clock.elapsed(), totals, limits);
+            if shutdown_pending && !populated(cg)? {
+                break;
+            }
+        }
+        let metrics = resources.snapshot();
+        if clock.elapsed() >= next_snapshot {
+            let row = json!({"resources":metrics,"cgroup_inode":identity.1,"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"local_hold":local_hold,"control_hold":controller.has_hold(),"blocked":blocked||local_hold,"shutdown_pending":shutdown_pending,"limit_bytes":budget,"window_ms":window,"standby_enabled":standby.is_some(),"leader_exited":leader_exit.is_some()});
+            if let Err(e) = monitor::publish(&a[1], row) {
+                eprintln!("snapshot failed: {e}");
+            }
+            next_snapshot = clock.elapsed() + Duration::from_millis(500);
         }
         let accepted = match listener.accept() {
             Ok((s, _)) => Ok((s, false)),
@@ -375,9 +426,16 @@ fn run(
                     };
                     match controller.handle(&buf, &mut backend) {
                         Ok(reply) => {
+                            monitor::remote(&a[1], &reply, block.get(&0, 0).ok().map(|v| v != 0));
+                            if reply.get("actions").is_some() || reply.get("state").is_some() {
+                                next_snapshot = Duration::ZERO;
+                            }
                             let _ = writeln!(s, "{reply}");
                         }
-                        Err(e) => eprintln!("control request rejected: {e}"),
+                        Err(e) => {
+                            monitor::audit(&a[1], "rejected", "control", false, None);
+                            eprintln!("control request rejected: {e}");
+                        }
                     }
                     // A successful remote recovery begins a fresh local window.
                     if was_blocked && block.get(&0, 0)? == 0 {
@@ -416,6 +474,16 @@ fn run(
                 };
                 let reply = json!({"version":1,"ok":result.is_ok(),"error":result.err().map(|e|e.to_string()),"task_id":a[1],"standby_enabled":standby.is_some(),"binding":binding_info,"blocked":block.get(&0,0)?!=0,"shutdown_pending":shutdown_pending,"local_hold":local_hold,"control_hold":controller.has_hold(),"allowed_bytes":totals[0],"allowed_packets":totals[1],"dropped_bytes":totals[2],"dropped_packets":totals[3],"leader_exited":leader_exit.is_some()});
                 let _ = writeln!(s, "{reply}");
+                if matches!(op, "trip" | "resume" | "shutdown") {
+                    monitor::audit(
+                        &a[1],
+                        op,
+                        "local",
+                        reply["ok"] == true,
+                        reply["blocked"].as_bool(),
+                    );
+                    next_snapshot = Duration::ZERO;
+                }
                 if op == "shutdown" && !populated(cg)? {
                     break;
                 }
@@ -428,6 +496,16 @@ fn run(
             Err(e) => return Err(e.into()),
         }
         std::thread::sleep(Duration::from_millis(25));
+    }
+    if history.pending() {
+        let status = match leader_exit {
+            Some(s) => s,
+            None => child.wait()?,
+        };
+        let limits = resources
+            .limits
+            .sample(&a[1], cg, block.get(&0, 0).ok().map(|v| v != 0));
+        history.finish(cg, status, clock.elapsed(), read_totals()?, limits);
     }
     if let Some(guard) = standby {
         guard.finish()?;

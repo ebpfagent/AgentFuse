@@ -125,3 +125,84 @@ cleanup 取得排他锁并核验任务 ID、系统启动标识及 cgroup 设备�
 接管期间管理接口及 Go 控制服务不可用。备用进程不主动解冻、不放行，也不重启原任务。冻结或长期运行的任务需管理员处理。任务结束后可执行 task cleanup ID 回收遗留资源。该机制不覆盖两个监督进程同时退出、主程序卡死或主机重启。
 
 在 Rust 工程目录执行 sudo python3 tests/standby_smoke.py。测试使用有限时长的本地 UDP 发送任务，依次验证联网状态下故障接管、已阻断状态下故障接管和正常退出。管理进程只对本次启动的测试监督程序注入故障。
+
+## 任务监控与审计
+
+在执行器所在的主机上，以管理员权限查看任务。以下命令在 Rust 工程目录运行。
+
+~~~sh
+sudo target/release/task list
+sudo target/release/task list --json
+sudo target/release/task watch
+sudo target/release/task logs
+sudo target/release/task logs demo
+~~~
+
+将 demo 换成任务 ID。交互终端每秒刷新一次，输入 R 回车立即刷新，输入 Q 回车退出。输出重定向时只打印一次。退出看板不会停止任务。
+
+ALLOWED_B 和 DROPPED_PKT 分别为任务启动以来放行的字节数和丢弃的包数。LIMIT_B 是每个 WINDOW_MS 时间窗口的字节预算。判断当前出站限制时查看 BLOCKED，冻结状态可与网络限制同时存在。JSON 输出中的 local_hold 和 control_hold 分别表示本地限制与控制端限制。
+
+监督进程每 500 毫秒更新一次快照。任务锁已释放、快照缺失、所属 cgroup 不匹配或快照超过 2.5 秒未更新时，列表显示 unavailable，缺失的计数用短横线表示。standby 表示任务锁仍被占用且存在备用进程写入的阻断标记。empty 表示任务组已空，draining 表示监督进程正在等待任务结束。
+
+审计文件位于 /var/lib/agentfuse/events.jsonl，每行记录一次操作。ts_ms 为 Unix 毫秒时间戳，source 标识操作来源，ok 表示操作结果，blocked 表示操作后的出站限制状态。多动作控制请求共用整次请求的结果与最终网络状态。日志不保存命令原文。查询只扫描文件末尾 256 KiB，logs 最多返回 50 条匹配记录，watch 显示最近 6 条。日志写入失败时监督进程向标准错误输出告警，继续执行网络策略。长期运行时需配置日志轮转。
+
+运行 sudo python3 tests/monitor_smoke.py 可核对本地与控制协议触发的熔断、恢复、快照清理和审计顺序。
+
+### CPU 与内存告警
+
+执行器每 500 毫秒读取任务 cgroup 的 cpu.stat 和 memory.current，统计范围包括任务及其子进程。CPU% 按两次采样间的 CPU 时间增量与实际经过时间计算，单核满载为 100%，多核并行可超过 100%。MEM_MiB 反映 cgroup 当前计入的内存，包含文件缓存等开销。首次采样尚无 CPU 增量，缺失值显示为短横线。
+
+告警默认关闭。启动任务时可单独设置 CPU 或内存阈值，取值为正整数。以下示例以单核 80% 和 512 MiB 为阈值，任务运行 30 秒。
+
+~~~sh
+sudo env AGENTFUSE_CPU_WARN_PCT=80 AGENTFUSE_MEM_WARN_MIB=512 \
+  target/release/task run demo target/bpfel-unknown-none/release/agentfuse-task-ebpf \
+  10000000 60000 "$(id -u)" "$(id -g)" -- /bin/sleep 30
+~~~
+
+从普通用户终端启动示例，在另一终端运行 sudo target/release/task watch。连续三个样本达到或超过阈值时，ALERT 列显示 CPU、MEM 或 CPU+MEM，日志记录 resource_high。连续三个样本低于阈值的 90% 时记录 resource_recovered。缺失样本中断连续计数。告警仅用于观察，不执行熔断、冻结或终止操作。
+
+task list --json 的 resources 对象提供 cpu_usage_usec、cpu_pct、memory_bytes、cpu_warn_pct、memory_warn_bytes、cpu_alert 和 memory_alert。告警未配置或指标不可用时，对应告警字段为 null。资源日志以 source 区分 cpu 和 memory，同时保存触发时的指标与阈值。
+
+如果任务缺少 memory.current，执行器会尝试在 /sys/fs/cgroup/agentfuse/cgroup.subtree_control 启用 memory 控制器。该设置对本目录下的子任务持续生效。若仍不可用，未配置内存告警的任务继续运行，显式要求内存告警的任务则在启动负载前报错。
+
+运行 sudo python3 tests/resources_smoke.py 可验证负载升高与回落时的告警顺序、重复告警抑制和出站状态。测试使用本地计算和 48 MiB 临时内存映射。
+
+### 按任务限制资源
+
+在启动任务时设置以下环境变量。各项独立生效，只接受正整数。留空请直接省略对应变量，任务仍受父 cgroup 的限制。
+
+| 变量 | 内核配置 | 含义 |
+| --- | --- | --- |
+| AGENTFUSE_CPU_MAX_PCT | cpu.max | 每 100 毫秒的 CPU 时间配额，100 代表一个逻辑核，150 代表一个半核 |
+| AGENTFUSE_MEM_MAX_MIB | memory.max | 任务组内存上限，单位 MiB。未单独限制交换空间 |
+| AGENTFUSE_PIDS_MAX | pids.max | 同时存在的线程总数，包括主进程、子进程及其线程 |
+
+从普通用户终端执行以下示例，为任务分配半核、256 MiB 内存和 32 个线程名额。
+
+~~~sh
+sudo env AGENTFUSE_CPU_MAX_PCT=50 AGENTFUSE_MEM_MAX_MIB=256 AGENTFUSE_PIDS_MAX=32 \
+  target/release/task run limited target/bpfel-unknown-none/release/agentfuse-task-ebpf \
+  10000000 60000 "$(id -u)" "$(id -g)" -- /bin/sleep 30
+~~~
+
+执行器仅在 AgentFuse 父目录按需启用控制器，任务结束后保留控制器。上限写入各任务的 cgroup 并在启动负载前读回核对，任何一项设置失败都会取消本次启动。CPU 配额用尽后内核暂缓调度。内存达到上限时内核尝试回收，回收不足时可能终止组内进程。线程名额耗尽时创建请求可能返回 EAGAIN。设置告警时可将告警阈值设在资源上限以下。
+
+通过 task list --json 查看 resources.limits。每 500 毫秒采样一次，监督程序正常退出前再读取一次。未配置或不可读的计数显示为 null。task logs 的 cpu_throttled、memory_limit、oom_kill、pids_denied 分别记录限速周期、内存触限、组内进程被 OOM 终止和创建被拒。resources.delta 为本次新增计数。内存触限与 OOM 终止分别计数，单凭 oom_kill 无法判断是否由本任务上限引起。
+
+运行 sudo python3 tests/limits_smoke.py 核对三项内核配置、CPU 限速和进程创建被拒的审计记录。测试不主动触发 OOM。
+
+### 任务运行摘要
+
+主进程退出且任务组首次清空后，监督程序将本次运行的统计结果追加到 /var/lib/agentfuse/history.jsonl。实时快照清理后仍可按任务 ID 查询。命令默认扫描文件末尾 256 KiB，按写入顺序返回最近 50 条匹配记录，每行一个 JSON 对象。
+
+~~~sh
+sudo target/release/task history
+sudo target/release/task history demo
+~~~
+
+结合 boot_id、cgroup_inode 和 started_ms 区分同名任务。duration_ms 使用单调时钟，覆盖主进程退出后仍在运行的子进程。leader_exit_code 和 leader_signal 仅描述主进程。allowed_bytes、dropped_bytes 和对应的包计数统计整个任务组的出站流量。
+
+cpu_usage_usec 是累计 CPU 时间。sampled_cpu_peak_pct 与 sampled_memory_peak_bytes 来自周期采样，短时峰值可能落在采样间隔内。memory_peak_bytes 来自内核 memory.peak。无法取得的指标为 null。limits 保存配置的上限及最终触限计数。
+
+监督程序异常退出可能导致摘要缺失。文件写入失败时向标准错误输出告警。运行 sudo python3 tests/history_smoke.py 可验证主进程提前退出后的子进程流量统计及摘要去重。测试中的主进程按设计返回 7。
