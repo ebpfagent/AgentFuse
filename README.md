@@ -7,21 +7,23 @@ AgentFuse 面向 Coding Agent 的资源消耗监控与控制场景，由 Go 业�
 | ebpfagent-go/ | Go 业务模块 |
 | ebpfagent-rust/ | 任务隔离、网络统计、熔断与控制执行 |
 
-## Rust 模块
+## Rust 任务防护
 
-Rust 执行器基于 Aya/eBPF 和 cgroup v2，为新建任务提供独立的出站网络统计与控制，并通过本地 socket 接收控制命令。
+执行器将每个任务及其子进程放入独立的 cgroup v2。网络流量达到设定的熔断条件时，eBPF 丢弃该任务后续的出站数据包，其他任务继续运行。管理员可查看实时状态、解除本地限制，并在任务结束后查询资源消耗和退出结果。
+
+| 使用场景 | 入口 |
+|---|---|
+| 构建、启动与资源策略 | [Rust 使用说明](ebpfagent-rust/README.md) |
+| 为控制用户生成配置、核对任务身份 | [控制协议与接入](ebpfagent-rust/CONTROL_PROTOCOL.md#控制端接入检查) |
+| 按进程实例关联事件 | [进程事件协议](ebpfagent-rust/PROCESS_EVENTS.md) |
+| 复现实验与核对数据 | [验证记录](ebpfagent-rust/VALIDATION.md) |
+
+准备好 Rust nightly、rust-src、Clippy、rustfmt 和 bpf-linker 后，从仓库根目录执行以下命令。构建使用普通用户权限，运行测试时按提示输入 sudo 密码。
 
 ```bash
 cd ebpfagent-rust
-cargo run --locked -p xtask -- build
-cargo test --locked -p agentfuse-collector
-sudo python3 tests/runtime_smoke.py
+python3 tests/verify.py
 ```
-
-环境准备、使用方法和适用范围见 [Rust 说明](ebpfagent-rust/README.md)。接口见 [控制协议](ebpfagent-rust/CONTROL_PROTOCOL.md)，验证结果见 [验证记录](ebpfagent-rust/VALIDATION.md)。
-
-当前 Rust 已完成编译和单元测试验证，完整内核运行验收及 Go 实际联调仍待完成。原系统调用采集工程的历史实现保留在 Git 提交记录中。
-
 
 ## Rust 系统架构
 
@@ -55,7 +57,7 @@ cgroup egress / eBPF
 | xtask/ | eBPF 及用户态构建 |
 | tests/runtime_smoke.py | 本地流量与控制流程的运行验证 |
 
-工程另保留 syscall 采集入口用于对照。当前任务防护以 `task` 为入口，网络统计来自 cgroup egress，不依赖应用语言或 SDK 的事件上报。
+进程事件采集器按指定 TGID 和进程创建时间关联系统调用。当前任务防护以 `task` 为入口，网络统计来自 cgroup egress，不依赖应用语言或 SDK 的事件上报。
 
 ### 流量统计与熔断
 
@@ -63,9 +65,13 @@ eBPF 使用每 CPU 计数器记录允许字节、允许包数、丢弃字节和�
 
 统计单位为 skb 长度，包含协议开销和重传；它不等于 Token、费用或远端实际接收量。用户态轮询存在调度延迟，触发前可能产生额外流量。Token 和费用阈值通过业务控制接口对接。
 
+### 资源与运行记录
+
+`task watch` 显示各任务的网络计数、CPU 使用率、内存占用和告警状态。可分别设置 CPU 与内存告警阈值，以及 CPU、内存和线程数上限。告警只记录状态变化，硬上限由内核执行。`task logs` 查询控制与触限记录，`task history` 查询已结束任务的统计摘要。
+
 ### 任务启动与权限
 
-监督程序需要 root 权限管理 cgroup 和加载 eBPF。被保护命令在 exec 前加入任务 cgroup，再切换到指定的非 root UID/GID，移除附加组并设置 no_new_privs。控制 socket 检查对端 UID，目前仅允许 root 客户端。
+监督程序需要 root 权限管理 cgroup 和加载 eBPF。被保护命令在 exec 前加入任务 cgroup，再切换到指定的非 root UID/GID，移除附加组并设置 no_new_privs。管理端点仅接受 root 连接。设置 `AGENTFUSE_CONTROL_UID` 后，执行器为指定普通用户创建独立的 JSON 控制端点，并检查连接方 UID。控制用户与任务用户必须分开。
 
 任务主进程退出后，监督程序继续管理仍存活的子进程。只有整个 cgroup 清空后才允许 shutdown。持久记录保留任务 ID 与绑定信息，新任务使用新的 ID，防止同名目标被误认为原任务。
 
@@ -93,32 +99,33 @@ sudo ./target/release/task run "$TASK_ID" \
 示例配置 10 秒窗口、1 MiB 出站流量阈值；sleep 仅演示任务生命周期。另一终端使用实际任务 ID 执行以下命令：
 
 ```bash
-sudo ./target/release/task status <任务ID>
-sudo ./target/release/task trip <任务ID>
-sudo ./target/release/task resume <任务ID>
+read -r -p "任务 ID: " TASK_ID
+sudo ./target/release/task status "$TASK_ID"
+sudo ./target/release/task trip "$TASK_ID"
+sudo ./target/release/task resume "$TASK_ID"
 # 任务及子进程全部退出后执行
-sudo ./target/release/task shutdown <任务ID>
+sudo ./target/release/task shutdown "$TASK_ID"
 ```
 
-### 验证与当前进度
+### 验证结果
 
-| 项目 | 当前状态 |
+2026 年 12 月 21 日，Rust 提交 `8382b22` 在 Ubuntu 24.04.4 LTS / WSL2 上通过全部 18 项检查。单元测试计为其中一项。
+
+| 项目 | 实测结果 |
 |---|---|
-| 单元测试 | 25 项通过，目录迁移后复测通过 |
-| 静态检查 | task 的 Clippy 严格检查通过 |
-| 用户态构建 | Release 构建通过 |
-| 文件写入与手动熔断 | 上一版本运行记录显示 PASS，当前版本待完整复测 |
-| 自动熔断及 JSON 控制运行测试 | 测试脚本已实现，完整通过记录待补充 |
-| Go 实际客户端联调 | 待完成 |
-| TCP 长连接、IPv6、多任务及性能对比 | 待验证 |
+| 工程检查 | 格式检查、61 项单元测试、Clippy 严格检查、Release 构建和环境检测均通过 |
+| 网络与控制 | 文件写入对照、手动与自动熔断、JSON 控制及 IPv4、IPv6 原连接恢复均通过 |
+| 进程与权限 | 多线程进程身份识别、授权访问及非授权访问拒绝均通过 |
+| 资源与故障 | 实时监控、告警、限额、历史记录、延迟关闭、异常清理和备用接管均通过 |
+| 并发与性能 | 双任务隔离通过，完成五轮本机 TCP 配对测试 |
 
-单元测试覆盖窗口边界、协议字段、目标校验、命令顺序、事故隔离、重复恢复、日志故障与容量边界。模拟后端测试与内核实际运行测试分别记录，具体命令和证据见 Rust 验证文档。
+控制动作由测试客户端发起。Go 业务客户端的预算触发与恢复、真实 Coding Agent 工作负载仍需单独验证。各组数据及复测命令见[验证记录](ebpfagent-rust/VALIDATION.md)。
 
 ### 适用范围
 
 当前保护范围为执行器启动的普通任务及其子进程的出站 IP 流量。外部代理代发、继承的外部 socket 和特权进程主动逃逸尚未形成覆盖结论。已发送请求无法撤回，远端费用可能继续结算。
 
-BPF 链接尚未持久化，监督程序异常退出后网络保护可能解除，冻结状态可能遗留。跨重启接管、低权限控制服务及模型降级等上层恢复功能仍待实现。
+默认配置下，监督程序异常退出可能解除网络保护。启用 `AGENTFUSE_STANDBY=1` 后，备用进程在主监督程序退出时接管并阻断出站流量，直至任务组清空。接管期间控制接口不可用，冻结状态需人工处理。该机制不覆盖主机重启或两个监督进程同时退出。
 
 ---
 

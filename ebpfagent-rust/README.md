@@ -2,6 +2,8 @@
 
 AgentFuse 面向 Coding Agent 的异常资源消耗场景，采用用户态策略与内核网络控制相结合的方式，对指定任务执行流量监测、网络熔断和恢复。Rust 模块负责任务隔离与控制执行，Token 和费用等业务数据由 Go 模块处理。
 
+[完整回归结果](VALIDATION.md) · [控制端接入](CONTROL_PROTOCOL.md#控制端接入检查) · [进程事件字段](PROCESS_EVENTS.md)
+
 ## 架构与功能
 
 任务启动前加入独立的 cgroup v2，子进程继承任务归属。eBPF 程序挂载于 cgroup egress，统计允许与丢弃的网络字节和数据包；用户态监督程序以约 25 ms 的轮询间隔读取统计量，执行近似固定窗口的流量阈值策略。
@@ -22,12 +24,12 @@ AgentFuse 面向 Coding Agent 的异常资源消耗场景，采用用户态策�
 
 ## 构建环境
 
-开发与已有验证环境为 Ubuntu/WSL、x86_64。运行依赖 cgroup v2、内核 BPF/cgroup BPF 支持、Rust nightly、rust-src 和 bpf-linker；运行测试还需要 Python 3。任务监督程序需要 root 权限，被保护进程以指定的非 root UID/GID 运行。
+开发与已有验证环境为 Ubuntu/WSL、x86_64。运行依赖 cgroup v2、内核 BPF/cgroup BPF 支持、Rust nightly、rust-src 和 bpf-linker。完整回归使用 rustfmt、Clippy 和 Python 3.9 及以上版本。任务监督程序需要 root 权限，被保护进程以指定的非 root UID/GID 运行。
 
 在本目录执行：
 
 ```bash
-rustup toolchain install nightly --component rust-src
+rustup toolchain install nightly --component rust-src --component rustfmt --component clippy
 cargo install bpf-linker
 cargo run --locked -p xtask -- build
 ./target/release/task doctor
@@ -66,21 +68,21 @@ sudo python3 tests/runtime_smoke.py
 ## 适用范围与限制
 
 - 流量计数采用 skb 长度，包含协议开销及重传，不等于应用负载、成功送达量或 Token 用量。
-- 网络策略作用于任务的出站 IP 流量。已发出的请求无法撤回；既有 TCP 连接的实际阻断效果仍需专项测试。
+- 网络策略作用于任务的出站 IP 流量。已发出的请求无法撤回。IPv4 和 IPv6 本机测试均观察到原 TCP 连接在解除阻断后恢复传输。
 - 用户态轮询和调度存在延迟，窗口阈值不构成严格实时配额，触发前可能产生额外流量。
 - 当前覆盖由执行器启动的普通任务及其子进程。继承的外部 socket、外部代理代发和特权进程主动逃逸不在已验证范围内。
 - BPF 链接尚未持久化。监督程序异常退出后网络保护可能解除，冻结状态可能遗留；跨重启接管尚未实现。
-- 网络熔断控制出站流量；冻结与解冻是独立动作。模型降级、上下文清理及低权限控制服务尚未实现。
+- 网络熔断控制出站流量；冻结与解冻是独立动作。模型降级与上下文清理由上层应用决定。
 
 ## 监督程序停止行为
 
 SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgroup 中仍有任务时继续维护网络策略和控制接口，全部任务退出后清理资源。status 返回 shutdown_pending 标识待退出状态。被保护任务处于独立进程组，不接收监督程序所在终端的 Ctrl+C。
 
-冻结任务需先显式解冻或结束，否则监督程序会持续等待。SIGKILL、崩溃及跨重启的保护持久性尚未实现。
+冻结任务需先显式解冻或结束，否则监督程序会持续等待。主进程异常退出时的处理见[备用接管](#主监督程序异常退出时的网络保护)。
 
 ## 普通用户控制接入
 
-通过 AGENTFUSE_CONTROL_UID 为独立控制用户开放任务专用 JSON 接口。身份配置、Go 配置字段及任务对应关系见 [联调接入](INTEGRATION.md)。
+通过 AGENTFUSE_CONTROL_UID 为独立控制用户开放任务专用 JSON 接口。身份配置、Go 配置字段及任务对应关系见 [联调接入](CONTROL_PROTOCOL.md#控制权限与任务绑定)。
 
 ## 进程事件身份
 
@@ -106,8 +108,10 @@ SIGINT/SIGTERM 请求延迟退出，不主动终止任务。监督程序在 cgro
 每个新任务在 /run/agentfuse 下建立独立锁文件，监督程序在任务生命周期内持有排他锁。管理端点失联时，可通过本地文件检查状态。
 
 ```bash
-sudo ./target/release/task inspect <任务ID>
-sudo ./target/release/task cleanup <任务ID>
+read -r -p "任务 ID: " TASK_ID
+sudo ./target/release/task inspect "$TASK_ID"
+# 确认 cleanup_eligible 为 true 后执行
+sudo ./target/release/task cleanup "$TASK_ID"
 ```
 
 inspect 返回监督锁占用状态 supervisor_lock_held、任务及后代存活状态 populated、冻结状态 frozen 和清理前置条件 cleanup_eligible。journal_blocked 与 journal_frozen 仅表示最后保存的记录，无法证明当前内核防护仍在生效。
@@ -206,10 +210,6 @@ sudo target/release/task history demo
 cpu_usage_usec 是累计 CPU 时间。sampled_cpu_peak_pct 与 sampled_memory_peak_bytes 来自周期采样，短时峰值可能落在采样间隔内。memory_peak_bytes 来自内核 memory.peak。无法取得的指标为 null。limits 保存配置的上限及最终触限计数。
 
 监督程序异常退出可能导致摘要缺失。文件写入失败时向标准错误输出告警。运行 sudo python3 tests/history_smoke.py 可验证主进程提前退出后的子进程流量统计及摘要去重。测试中的主进程按设计返回 7。
-
-### 控制端连接检查
-
-使用授权账号运行 `task probe ID --yaml`，核对任务身份并生成钱包控制配置。命令只查询能力，具体步骤见[联调接入](INTEGRATION.md#控制端接入检查)。
 
 ## 回归测试与环境核对
 
