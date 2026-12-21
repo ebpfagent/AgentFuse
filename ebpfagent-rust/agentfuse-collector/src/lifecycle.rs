@@ -74,6 +74,56 @@ fn eligible(locked: bool, populated: bool, frozen: bool) -> Result<()> {
 }
 
 pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
+    println!("{}", inspect_one(id, cleanup)?);
+    Ok(())
+}
+
+pub fn recoveries() -> Result<()> {
+    ensure!(unsafe { libc::geteuid() } == 0, "requires root");
+    let mut ids = std::collections::BTreeSet::new();
+    for (base, suffix) in [(BASE, ""), (RUN, ".lock")] {
+        if !Path::new(base).try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(base)? {
+            let name = entry?.file_name();
+            if let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(suffix))
+                .filter(|id| super::valid_id(id))
+            {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    let rows: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            inspect_one(id, false).unwrap_or_else(|e| {
+                json!({"task_id": id, "state": "unverified",
+                "cleanup_eligible": false, "error": e.to_string()})
+            })
+        })
+        .collect();
+    println!("{}", json!(rows));
+    Ok(())
+}
+
+fn recovery_state(locked: bool, standby: bool, populated: bool, frozen: bool) -> &'static str {
+    if locked && standby {
+        "standby"
+    } else if locked {
+        "locked"
+    } else if frozen {
+        "orphan_frozen"
+    } else if populated {
+        "orphan_running"
+    } else {
+        "cleanup_candidate"
+    }
+}
+
+fn inspect_one(id: &str, cleanup: bool) -> Result<serde_json::Value> {
     ensure!(unsafe { libc::geteuid() } == 0, "requires root");
     let cg = Path::new(BASE).join(id);
     let lock = OpenOptions::new()
@@ -96,7 +146,7 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
     let populated = flag(&events, "populated")?;
     let frozen = flag(&events, "frozen")?;
     let marker = Path::new(RUN).join(format!("{id}.standby"));
-    let mut report = json!({"task_id":id,"standby_block_confirmed":locked && marker.exists(),"supervisor_lock_held":locked,"populated":populated,
+    let mut report = json!({"state":recovery_state(locked,marker.exists(),populated,frozen),"task_id":id,"standby_block_confirmed":locked && marker.exists(),"supervisor_lock_held":locked,"populated":populated,
         "frozen":frozen,"journal_blocked":journal.blocked,"journal_frozen":journal.frozen,
         "cleanup_eligible":eligible(locked,populated,frozen).is_ok(),"cleaned":false});
     if cleanup {
@@ -139,11 +189,11 @@ pub fn inspect(id: &str, cleanup: bool) -> Result<()> {
         }
         fs::remove_dir(&cg)?;
         release(id)?;
+        report["state"] = json!("cleaned");
         report["cleaned"] = json!(true);
         report["cleanup_eligible"] = json!(false);
     }
-    println!("{report}");
-    Ok(())
+    Ok(report)
 }
 
 pub fn release(id: &str) -> Result<()> {
@@ -157,6 +207,19 @@ pub fn release(id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_never_recommends_live_or_frozen_tasks() {
+        for n in 0..16 {
+            let (locked, standby, populated, frozen) =
+                (n & 1 != 0, n & 2 != 0, n & 4 != 0, n & 8 != 0);
+            let state = recovery_state(locked, standby, populated, frozen);
+            assert_eq!(
+                state == "cleanup_candidate",
+                eligible(locked, populated, frozen).is_ok()
+            );
+            assert_eq!(state == "standby", locked && standby);
+        }
+    }
     #[test]
     fn reject_uncertain_group_state() {
         for s in ["", "populated 2", "populated 0\npopulated 1"] {

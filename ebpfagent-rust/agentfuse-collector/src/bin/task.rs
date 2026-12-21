@@ -11,6 +11,8 @@ mod lifecycle;
 mod limits;
 #[path = "../monitor.rs"]
 mod monitor;
+#[path = "../probe.rs"]
+mod probe;
 #[path = "../resources.rs"]
 mod resources;
 #[path = "../standby.rs"]
@@ -144,21 +146,42 @@ fn valid_id(s: &str) -> bool {
 }
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|s| s == "probe") {
+        return probe::cli(&a);
+    }
     if matches!(
         a.first().map(String::as_str),
         Some("list" | "watch" | "logs" | "history")
     ) {
         return monitor::cli(&a);
     }
-    if a.first().map(String::as_str) == Some("doctor") {
+    if a.as_slice() == ["recoveries"] {
+        return lifecycle::recoveries();
+    }
+    if a.as_slice() == ["doctor"] {
+        let os = fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let name = os
+            .lines()
+            .find_map(|s| s.strip_prefix("PRETTY_NAME="))
+            .map(|s| s.trim_matches('"'));
+        let controllers =
+            fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
+        let available: Vec<_> = controllers.split_whitespace().collect();
+        let missing: Vec<_> = ["cpu", "memory", "pids"]
+            .into_iter()
+            .filter(|v| !available.contains(v))
+            .collect();
         println!(
             "{}",
-            json!({"cgroup_v2":std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),"root":unsafe{libc::geteuid()}==0,"platform":std::env::consts::ARCH})
+            json!({"distribution":name,"controllers":available,"missing_controllers":missing,
+            "kernel_btf":Path::new("/sys/kernel/btf/vmlinux").is_file(),
+            "tracefs_visible":(["/sys/kernel/tracing/events","/sys/kernel/debug/tracing/events"].iter().any(|p|Path::new(p).is_dir())),
+            "little_endian":cfg!(target_endian="little"),"cgroup_v2":std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),"root":unsafe{libc::geteuid()}==0,"platform":std::env::consts::ARCH})
         );
         return Ok(());
     }
     if a.len() < 2 || !valid_id(&a[1]) {
-        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task list [--json] | task watch | task logs [ID] | task history [ID]")
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task recoveries | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml]")
     }
     if matches!(a[0].as_str(), "inspect" | "cleanup") {
         if a.len() != 2 {

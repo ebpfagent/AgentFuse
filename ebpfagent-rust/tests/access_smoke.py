@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pwd
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,35 @@ def request(endpoint, uid, gid, frame):
     return json.loads(result) if result.startswith('{') else result
 
 
+def check_probe(task, ctl, uid, gid, binding, caps):
+    # The controller account may not have access to the developer's home.
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "task"
+        shutil.copyfile(BIN, binary)
+        binary.chmod(0o755)
+        Path(tmp).chmod(0o711)
+
+        def probe(user, group, *args):
+            return subprocess.run([binary, "probe", task, *args], user=user,
+                                  group=group, extra_groups=[], capture_output=True,
+                                  text=True, timeout=4)
+
+        result = probe(ctl.pw_uid, ctl.pw_gid)
+        assert result.returncode == 0, result.stderr
+        config = json.loads(result.stdout)
+        expected = {key: binding[key] for key in
+                    ("control_socket", "target", "control_version", "control_peer_uid")}
+        expected["freeze_on_trip"] = "ensure_target_frozen" in caps
+        assert config == expected
+        yaml = probe(ctl.pw_uid, ctl.pw_gid, "--yaml")
+        assert yaml.returncode == 0, yaml.stderr
+        fields = [line.split(": ", 1) for line in yaml.stdout.splitlines()]
+        assert {k: json.loads(v) for k, v in fields} == expected
+        denied = probe(uid, gid)
+        assert denied.returncode != 0 and not denied.stdout
+        print("PASS control_probe", flush=True)
+
+
 def main():
     uid, gid = int(os.environ.get('SUDO_UID', '0')), int(os.environ.get('SUDO_GID', '0'))
     if os.geteuid() != 0 or not uid or not gid:
@@ -64,7 +94,10 @@ def main():
             assert endpoint.stat().st_uid == ctl.pw_uid and endpoint.stat().st_mode & 0o777 == 0o600
             assert endpoint.parent.stat().st_mode & 0o777 == 0o700
             send = lambda f: request(endpoint, ctl.pw_uid, ctl.pw_gid, f)
-            assert BLOCK in send(frame(task))['capabilities']
+            caps = send(frame(task))['capabilities']
+            assert BLOCK in caps
+            check_probe(task, ctl, uid, gid, binding, caps)
+            assert not control(task, 'status')['blocked']
             assert request(endpoint, uid, gid, frame(task)) == 'DENIED'
             wrong = send(frame('wrong-target', [BLOCK]))
             assert not isinstance(wrong, dict) or not confirmed(wrong)

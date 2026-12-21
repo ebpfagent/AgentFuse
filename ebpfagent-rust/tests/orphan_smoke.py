@@ -18,6 +18,10 @@ def main():
     paths.append(Path("/sys/fs/cgroup/agentfuse") / task)
     journal = Path("/var/lib/agentfuse") / (task + ".json")
 
+    def scan():
+        output = subprocess.check_output([BIN, "recoveries"], timeout=4)
+        return [r["state"] for r in json.loads(output) if r["task_id"] == task]
+
     def refuse():
         result = subprocess.run([str(BIN), "cleanup", task], capture_output=True, timeout=3)
         assert result.returncode != 0 and all(p.exists() for p in paths), result.stderr
@@ -32,15 +36,19 @@ def main():
             state = control(task, "inspect")
             assert state["supervisor_lock_held"] and state["populated"]
             refuse()
+            assert scan() == ["locked"]
             original = journal.read_bytes()
             proc.kill()
             proc.wait(timeout=3)
             state = control(task, "inspect")
+            assert scan() == ["orphan_running"]
             assert not state["supervisor_lock_held"] and state["populated"]
             refuse()
             eventually(lambda: control(task, "inspect")["cleanup_eligible"], seconds=10)
+            assert scan() == ["cleanup_candidate"]
             assert control(task, "cleanup")["cleaned"]
             assert not any(p.exists() for p in paths)
+            assert scan() == []
             assert original == journal.read_bytes()
         except BaseException:
             log.seek(0)

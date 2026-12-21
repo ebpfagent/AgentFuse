@@ -206,3 +206,33 @@ sudo target/release/task history demo
 cpu_usage_usec 是累计 CPU 时间。sampled_cpu_peak_pct 与 sampled_memory_peak_bytes 来自周期采样，短时峰值可能落在采样间隔内。memory_peak_bytes 来自内核 memory.peak。无法取得的指标为 null。limits 保存配置的上限及最终触限计数。
 
 监督程序异常退出可能导致摘要缺失。文件写入失败时向标准错误输出告警。运行 sudo python3 tests/history_smoke.py 可验证主进程提前退出后的子进程流量统计及摘要去重。测试中的主进程按设计返回 7。
+
+### 控制端连接检查
+
+使用授权账号运行 `task probe ID --yaml`，核对任务身份并生成钱包控制配置。命令只查询能力，具体步骤见[联调接入](INTEGRATION.md#控制端接入检查)。
+
+## 回归测试与环境核对
+
+在 Rust 工程目录以普通用户运行以下命令。构建完成后按提示输入 sudo 密码。
+
+~~~bash
+python3 tests/verify.py
+~~~
+
+脚本依次执行格式检查、单元测试、Clippy、内核和用户态构建、环境检测及 13 组运行测试。运行测试覆盖本机网络、进程身份、控制权限、监控、资源策略、历史记录、退出与接管、并发隔离及吞吐量对照。性能数据仅作本机对照。脚本同时检查退出码及各组预期的 PASS 标记。运行测试使用独立任务 ID，故障测试仅终止其创建的监督程序。
+
+每次运行在 target/verification 下生成独立目录，包含 report.md、report.json 和各项日志。PASS 表示全部检查通过，PARTIAL 表示有项目未执行，FAIL 表示检查失败。仅构建时使用 python3 tests/verify.py --build-only，运行测试标为 SKIP。完整运行时缺少 sudo 授权将返回非零退出码。
+
+### Ubuntu / WSL2 环境检查
+
+在 Ubuntu 终端运行 target/release/task doctor 检查系统、架构、字节序、cgroup v2、CPU、内存及进程数控制器、内核 BTF 和跟踪事件目录。当前构建目标为小端 bpfel。普通用户看不到 tracefs 时，使用 sudo target/release/task doctor 复核。环境字段仅反映当前权限下的可见性。内核加载、挂载和进程身份采集以实际运行报告为准。
+
+### 故障巡检
+
+~~~bash
+sudo target/release/task recoveries
+~~~
+
+命令只读扫描任务组及生命周期锁。locked 表示锁被占用，standby 表示同时存在接管标记。orphan_running 与 orphan_frozen 表示监督锁已释放，但任务仍有进程或仍被冻结。unverified 表示无法核实任务身份。上述状态均不允许清理。
+
+对 cleanup_candidate 项使用 sudo target/release/task inspect ID 复核，再按需执行 sudo target/release/task cleanup ID。清理时重新校验任务身份、生命周期锁、进程和冻结状态，保留审计记录。巡检不自动解冻、恢复网络或重建 eBPF 链接。
