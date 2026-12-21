@@ -206,3 +206,7 @@ sudo target/release/task history demo
 cpu_usage_usec 是累计 CPU 时间。sampled_cpu_peak_pct 与 sampled_memory_peak_bytes 来自周期采样，短时峰值可能落在采样间隔内。memory_peak_bytes 来自内核 memory.peak。无法取得的指标为 null。limits 保存配置的上限及最终触限计数。
 
 监督程序异常退出可能导致摘要缺失。文件写入失败时向标准错误输出告警。运行 sudo python3 tests/history_smoke.py 可验证主进程提前退出后的子进程流量统计及摘要去重。测试中的主进程按设计返回 7。
+
+### 控制端连接检查
+
+使用授权账号运行 `task probe ID --yaml`，核对任务身份并生成钱包控制配置。命令只查询能力，具体步骤见[联调接入](INTEGRATION.md#控制端接入检查)。

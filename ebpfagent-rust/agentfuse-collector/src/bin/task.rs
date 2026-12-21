@@ -11,6 +11,8 @@ mod lifecycle;
 mod limits;
 #[path = "../monitor.rs"]
 mod monitor;
+#[path = "../probe.rs"]
+mod probe;
 #[path = "../resources.rs"]
 mod resources;
 #[path = "../standby.rs"]
@@ -144,6 +146,9 @@ fn valid_id(s: &str) -> bool {
 }
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|s| s == "probe") {
+        return probe::cli(&a);
+    }
     if matches!(
         a.first().map(String::as_str),
         Some("list" | "watch" | "logs" | "history")
@@ -158,7 +163,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if a.len() < 2 || !valid_id(&a[1]) {
-        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task list [--json] | task watch | task logs [ID] | task history [ID]")
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml]")
     }
     if matches!(a[0].as_str(), "inspect" | "cleanup") {
         if a.len() != 2 {
