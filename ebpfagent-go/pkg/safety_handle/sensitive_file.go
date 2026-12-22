@@ -3,7 +3,7 @@ package safety_handle
 
 import (
 	"context"
-	"strings"
+	"path/filepath"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
@@ -27,34 +27,32 @@ func (s *SensitiveFile) Name() string { return "SensitiveFile" }
 // 区分写入（Critical）和读取（High/Info）。
 func (s *SensitiveFile) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
 	// 操作检查
-	path := e.Path
-	if path == "" {
+	path := filepath.Clean(e.Path)
+	if !filepath.IsAbs(path) {
 		return solution.SevInfo, ""
 	}
 	sys := e.SyscallName()
+	if sys != "openat" && sys != "read" && sys != "write" && sys != "unlinkat" {
+		return solution.SevInfo, ""
+	}
 	isWrite := sys == "write" || sys == "unlinkat"
 
 	for _, cw := range s.criticalWorks {
-		if path == cw || strings.HasSuffix(path, cw) {
+		if path == cw {
 			if isWrite {
-				return solution.SevCritical, "修改高敏感系统文件: " + cw
+				return solution.SevCritical, "尝试写入或删除高敏感系统文件"
 			}
-			return solution.SevHigh, "读取高敏感系统文件: " + cw
+			return solution.SevHigh, "尝试访问高敏感系统文件"
 		}
 	}
 
 	// 信息级别路径
-	for _, ip := range s.infoPaths {
-		if path == ip || strings.HasSuffix(path, ip) {
-			if isWrite {
-				return solution.SevCritical, "修改敏感系统文件: " + ip
+	if isWrite {
+		for _, ip := range s.infoPaths {
+			if path == ip {
+				return solution.SevCritical, "尝试写入或删除敏感系统文件"
 			}
-			if sys == "read" || sys == "openat" {
-				return solution.SevInfo, ""
-			}
-			return solution.SevMedium, "非预期方式访问: " + ip
 		}
 	}
-
 	return solution.SevInfo, ""
 }

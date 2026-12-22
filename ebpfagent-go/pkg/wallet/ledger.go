@@ -51,6 +51,10 @@ type Status struct {
 }
 
 type attempt struct {
+	TaskID          string         `json:"task_id,omitempty"`
+	TaskInstance    string         `json:"task_instance,omitempty"`
+	AfterFailure    bool           `json:"after_tool_failure,omitempty"`
+	Epoch           uint64         `json:"progress_epoch,omitempty"`
 	Amount          int64          `json:"amount_micros"`
 	State           string         `json:"state"`
 	Model           string         `json:"model,omitempty"`
@@ -76,6 +80,9 @@ type Ledger struct {
 }
 
 func OpenLedger(cfg Config, mode string) (*Ledger, error) {
+	if err := cfg.validateProgress(); err != nil {
+		return nil, err
+	}
 	if cfg.location == nil {
 		cfg.location = time.UTC
 		if cfg.Timezone != "" {
@@ -202,14 +209,10 @@ func (l *Ledger) Status() (Status, error) {
 }
 
 func (l *Ledger) reserve(id, model string, pricing Price, amount int64, session string) error {
-	return l.reserveWith(id, model, pricing, amount, session, nil)
+	return l.reservePolicy(id, model, pricing, amount, session, attempt{}, nil)
 }
 
-func (l *Ledger) reserveWith(id, model string, pricing Price, amount int64, session string, claim func(*bolt.Tx) error) error {
-	return l.reservePolicy(id, model, pricing, amount, session, attempt{}, claim)
-}
-
-func (l *Ledger) reservePolicy(id, model string, pricing Price, amount int64, session string, policy attempt, claim func(*bolt.Tx) error) error {
+func (l *Ledger) reservePolicy(id, model string, pricing Price, amount int64, session string, policy attempt, claim func(*bolt.Tx, *attempt) error) error {
 	a, err := l.assign(session, l.now())
 	if err != nil {
 		return err
@@ -245,7 +248,7 @@ func (l *Ledger) reservePolicy(id, model string, pricing Price, amount int64, se
 			}
 		}
 		if claim != nil {
-			if err := claim(tx); err != nil {
+			if err := claim(tx, &a); err != nil {
 				return err
 			}
 		}
@@ -314,6 +317,9 @@ func (l *Ledger) finalize(tx *bolt.Tx, t *totals, id string, a attempt, amount i
 		return err
 	}
 	final.Revision++
+	if err := l.attribute(tx, a, spent); err != nil {
+		return err
+	}
 	return putJSON(tx.Bucket(attempts), []byte(id), final)
 }
 

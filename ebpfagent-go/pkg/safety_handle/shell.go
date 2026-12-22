@@ -51,11 +51,11 @@ func (s *DealShell) Solve(_ context.Context, e *model.AggregatedEvent) (solution
 	}
 
 	for _, ag := range s.agentProcessNames {
-		if strings.Contains(e.Comm, ag) {
+		if e.Comm == ag {
 			return solution.SevInfo, ""
 		}
 	}
 
 	// shell execve本身是弱信号
-	return solution.SevLow, "非预期shell进程启动"
+	return solution.SevLow, "尝试执行非白名单 Shell"
 }

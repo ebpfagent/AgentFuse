@@ -1,0 +1,37 @@
+# Local fixture only. This model and the prices are synthetic.
+scope: codex-local
+currency: USD
+ledger: ./tmp/codex-wallet.db
+listen: 127.0.0.1:8765
+codex_responses: true
+upstreams:
+  responses: http://127.0.0.1:9000/v1/responses
+limit_micros: 1000000
+daily_limit_micros: 500000
+timezone: Asia/Shanghai
+projects:
+  demo: 500000
+sessions:
+  dev:
+    project: demo
+    limit_micros: 200000
+    token_env: WALLET_CODEX_SESSION_TOKEN
+models:
+  demo:
+    price_revision: fixture-v1
+    input_micros_per_million: 1000000
+    cached_read_micros_per_million: 500000
+    output_micros_per_million: 1000000
+    input_token_bound: 10000
+    max_output_tokens: 512
+reservation:
+  mode: full
+runtime_protection:
+  on_limit: session
+detection:
+  window_seconds: 60
+  retry_failures: 3
+  repeat_requests: 5
+  max_requests_per_window: 35
+  tool_loop_repeats: 3
+  pause_failed_tool_loop: true

@@ -1,150 +1,272 @@
-// 事件处理
+// Package pipeline dispatches each process to one FIFO worker.
 package pipeline
 
 import (
 	"context"
 	"errors"
-	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
-	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/rl_handle"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
-const (
-	coordTimeout = 5 * time.Second
-)
+type Options struct {
+	Health            settings.HealthConfig
+	DisableMonitoring bool // comparison benchmarks only
+	ReservedPercent   int  // zero retains the shared FIFO scheduler
+	QueueSize         int
+	Timeout           time.Duration
+}
 
-type pipelineResult struct {
-	alertType solution.AlertType
-	severity  solution.Severity
-	reason    string
+type item struct {
+	reserved bool
+	ctx      context.Context
+	event    model.AggregatedEvent
+	at       time.Time
+	done     chan struct{}
 }
 
 type Pipeline struct {
 	mapper        solution.AgentMapper
-	solvers       []solution.Solver
-	dealers       []solution.Dealwith
+	checks        []check
+	eventTimeouts atomic.Uint64
 	printer       solution.Printer
 	minAlertLevel solution.Severity
-	jobs          chan func()
-	workers       sync.WaitGroup
 	promptContext bool
+	timeout       time.Duration
+	queues        []worker
+	started       time.Time
+	depth, peak   atomic.Int64
+	slots         chan struct{}
+	gate          sync.RWMutex
+	closed        bool
+	workers       sync.WaitGroup
+
+	received, processed, failed, unknown atomic.Uint64
+	faults, incomplete, blocked          atomic.Uint64
+	latency                              latency
 }
 
-// 隔离存储
-func New(mapper solution.AgentMapper, printer solution.Printer,
-	solvers []solution.Solver, dealers []solution.Dealwith, minSev solution.Severity, workers int, promptContext bool) *Pipeline {
-	p := &Pipeline{
-		mapper:        mapper,
-		solvers:       solvers,
-		dealers:       dealers,
-		printer:       printer,
-		minAlertLevel: minSev,
-		jobs:          make(chan func(), max(1, workers)),
-		promptContext: promptContext,
+func New(mapper solution.AgentMapper, printer solution.Printer, solvers []solution.Solver, dealers []solution.Dealwith, minSev solution.Severity, workers int, promptContext bool, opts ...Options) *Pipeline {
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
 	}
-	for range max(1, workers) {
-		p.workers.Go(func() {
-			for job := range p.jobs {
-				job()
-			}
-		})
+	if o.QueueSize <= 0 {
+		o.QueueSize = 32
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = 5 * time.Second
+	}
+	p := &Pipeline{
+		mapper: mapper, printer: printer,
+		minAlertLevel: minSev, promptContext: promptContext, timeout: o.Timeout,
+		queues: make([]worker, max(workers, 1)), started: time.Now(),
+	}
+	p.register(o, solvers, dealers)
+	n := len(p.queues)
+	reserve := 0
+	if o.ReservedPercent > 0 && n > 1 && o.QueueSize >= n {
+		reserve = max(1, o.QueueSize*min(o.ReservedPercent, 100)/100/n)
+	}
+	shared := o.QueueSize - reserve*n
+	p.slots = make(chan struct{}, shared)
+	for i := range p.queues {
+		w := &p.queues[i]
+		w.inbox = make(chan item, shared+reserve)
+		if reserve > 0 {
+			w.reserved = make(chan struct{}, reserve)
+		}
+		if o.ReservedPercent > 0 {
+			w.pending = newPending(cap(w.inbox))
+		}
+		p.workers.Go(func() { p.work(w) })
 	}
 	return p
-
 }
 
-// Close waits for the workers. The caller stops submitting events before closing.
+// Close drains all accepted items, including synchronous callers.
 func (p *Pipeline) Close() {
-	close(p.jobs)
+	p.gate.Lock()
+	if !p.closed {
+		p.closed = true
+		for i := range p.queues {
+			close(p.queues[i].inbox)
+		}
+	}
+	p.gate.Unlock()
 	p.workers.Wait()
 }
 
-// 处理聚合事件
-func (p *Pipeline) ProcessEvent(ctx context.Context, evt *model.AggregatedEvent) {
-	procCtx, cancel := context.WithTimeout(ctx, coordTimeout)
-	defer cancel()
-
-	p.processOnce(procCtx, evt)
+// Submit blocks when both the target reserve and shared pool are full. Input order is the send order
+// of the single ingress reader. Concurrent callers must order related events.
+func (p *Pipeline) Submit(ctx context.Context, e model.AggregatedEvent) error {
+	return p.enqueue(item{ctx: ctx, event: e, at: time.Now()})
 }
 
-// 单次处理
-func (p *Pipeline) processOnce(ctx context.Context, evt *model.AggregatedEvent) {
-	// 从 SSL 事件中提取 Prompt 数据注入隔离层
-	// SSL_write (direction=0) → Agent 发给大模型的 Prompt
-	// SSL_read  (direction=1) → 大模型返回的 Response
-	prompt := ""
-	if p.promptContext && evt.EventType == 6 && evt.SSLDirection == model.SSLDirPrompt {
-		prompt = evt.SSLData[:min(len(evt.SSLData), 4096)]
+// ProcessEvent retains the original synchronous API.
+func (p *Pipeline) ProcessEvent(ctx context.Context, e *model.AggregatedEvent) {
+	done := make(chan struct{})
+	if p.enqueue(item{ctx: ctx, event: *e, at: time.Now(), done: done}) == nil {
+		<-done
 	}
+}
 
-	// 隔离存储
-	if err := p.mapper.Isolation(ctx, evt.Comm, evt.PID, prompt, 0); err != nil {
-		log.Printf("isolation error: %v", err)
+func (p *Pipeline) enqueue(v item) error {
+	p.gate.RLock()
+	defer p.gate.RUnlock()
+	if p.closed {
+		return errors.New("pipeline closed")
 	}
+	p.received.Add(1)
+	if v.event.SyscallName() == "unknown" {
+		p.unknown.Add(1)
+	}
+	if err := v.ctx.Err(); err != nil {
+		return err
+	}
+	w := &p.queues[v.event.Subject().Hash()%uint64(len(p.queues))]
+	w.received.Add(1)
+	if err := p.admit(w, &v); err != nil {
+		return err
+	}
+	maximum(&p.peak, p.depth.Add(1))
+	maximum(&w.peak, w.depth.Add(1))
+	w.inbox <- v
+	return nil
+}
 
-	// Events are processed in input order. The fixed worker pool handles independent detectors.
-	var wg sync.WaitGroup
-	errCh := make(chan pipelineResult, len(p.solvers)+len(p.dealers))
-	submit := func(run func()) {
-		wg.Add(1)
-		select {
-		case p.jobs <- func() {
-			defer wg.Done()
-			defer func() {
-				if recover() != nil {
-					log.Print("event detector panicked")
-				}
-			}()
-			if ctx.Err() == nil {
-				run()
-			}
-		}:
-		case <-ctx.Done():
-			wg.Done()
+type Stats struct {
+	EventTimeouts                                     uint64
+	Received, Processed, Failed, Unfinished           uint64
+	Unknown, DetectorFaults, Incomplete, Backpressure uint64
+	Queue, Peak                                       int
+	Average, P95, P99                                 time.Duration
+}
+
+func (p *Pipeline) Stats() Stats {
+	s := Stats{EventTimeouts: p.eventTimeouts.Load(),
+		Processed: p.processed.Load(), Failed: p.failed.Load(), Unknown: p.unknown.Load(),
+		DetectorFaults: p.faults.Load(), Incomplete: p.incomplete.Load(),
+		Backpressure: p.blocked.Load(), Queue: int(p.depth.Load()), Peak: int(p.peak.Load()),
+	}
+	s.Received = p.received.Load()
+	s.Unfinished = s.Received - s.Processed - s.Failed
+	s.Average, s.P95, s.P99 = p.latency.summary()
+	return s
+}
+
+func (p *Pipeline) process(v *item, w *worker) {
+	deadline := time.Now().Add(p.timeout)
+	if upstream, ok := v.ctx.Deadline(); ok && upstream.Before(deadline) {
+		deadline = upstream
+	}
+	base := &callBudget{parent: v.ctx, deadline: deadline}
+	defer base.stop()
+	ctx := &solution.EventContext{Context: base, Arrival: v.at}
+	e := &v.event
+	failed := false
+	defer func() {
+		if recover() != nil {
+			p.faults.Add(1)
+			failed = true
+		}
+		if v.ctx.Err() != nil {
+			return
+		} // interrupted events remain unfinished
+		if base.Err() != nil {
+			p.eventTimeouts.Add(1)
+			failed = true
+		}
+		if failed {
+			w.failed.Add(1)
+			p.failed.Add(1)
+		} else {
+			w.processed.Add(1)
+			p.processed.Add(1)
+		}
+		p.latency.record(time.Since(v.at))
+	}()
+	if e.SyscallName() == "unknown" && p.minAlertLevel == solution.SevInfo {
+		p.emit(ctx, e, solution.DetectionResult{RuleID: "input.unknown", Status: solution.EvidenceUnknown, Reasons: []solution.EvidenceReason{solution.Unsupported}, Category: solution.AlertResource, Message: "未支持的事件类型"})
+	}
+	if p.mapper != nil && e.Subject().Valid() {
+		prompt := ""
+		if p.promptContext && e.EventType == 6 && e.SSLDirection == model.SSLDirPrompt {
+			prompt = strings.Clone(e.SSLData[:min(len(e.SSLData), 4096)])
+		}
+		if err := p.mapper.Isolation(ctx, e.Comm, e.PID, prompt, 0); err != nil {
+			failed = true
 		}
 	}
-	for _, solver := range p.solvers {
-		submit(func() {
-			sev, reason := solver.Solve(ctx, evt)
-			if reason != "" && sev >= p.minAlertLevel && ctx.Err() == nil {
-				errCh <- pipelineResult{alertType: solution.AlertSecurity, severity: sev, reason: reason}
-			}
-		})
-	}
-	for _, dealer := range p.dealers {
-		submit(func() {
-			err := dealer.DealEvent(ctx, evt)
-			if err != nil && solution.SevMedium >= p.minAlertLevel && ctx.Err() == nil {
-				errCh <- pipelineResult{alertType: classifyDealwithError(err), severity: solution.SevMedium, reason: err.Error()}
-			}
-		})
-	}
-
-	wg.Wait()
-	close(errCh)
-
-	// 告警输出
-	for result := range errCh {
-		p.printer.Print(ctx, evt, result.reason, result.severity, result.alertType)
+	for i := range p.checks {
+		if !p.detect(ctx, v, &p.checks[i]) {
+			failed = true
+		}
 	}
 }
 
-func classifyDealwithError(err error) solution.AlertType {
-	errStr := err.Error()
-	switch {
-	case errors.Is(err, rl_handle.ErrHighAPICalls), strings.Contains(errStr, "API"), strings.Contains(errStr, "IO"),
-		strings.Contains(errStr, "frequency"), strings.Contains(errStr, "资源"):
-		return solution.AlertResource
-	case strings.Contains(errStr, "prompt"), strings.Contains(errStr, "loop"),
-		strings.Contains(errStr, "偏离"), strings.Contains(errStr, "隐瞒"),
-		strings.Contains(errStr, "终止"), strings.Contains(errStr, "规范"):
-		return solution.AlertLogic
-	default:
-		return solution.AlertLogic
+// Limit even malformed or cyclic error trees from extensions.
+func (p *Pipeline) results(ctx context.Context, e *model.AggregatedEvent, err error, res *outcome, left *int) {
+	if *left <= 0 {
+		res.failed = true
+		return
+	}
+	*left--
+	switch v := err.(type) {
+	case nil:
+		return
+	case *solution.DetectionResult:
+		if v == nil {
+			res.failed = true
+			return
+		}
+		normalized := *v
+		normalized.NormalizeEvidence()
+		if normalized.Incomplete {
+			res.insufficient = true
+		}
+		if !normalized.Incomplete || normalized.Status == solution.EvidencePartial {
+			res.hit = true
+		}
+		p.emit(ctx, e, normalized)
+		return
+	case interface{ Unwrap() []error }:
+		for _, child := range v.Unwrap() {
+			if *left == 0 {
+				res.failed = true
+				break
+			}
+			p.results(ctx, e, child, res, left)
+		}
+		return
+	case interface{ Unwrap() error }:
+		if cause := v.Unwrap(); cause != nil {
+			p.results(ctx, e, cause, res, left)
+			return
+		}
+	}
+	res.failed = true
+}
+
+func (p *Pipeline) emit(ctx context.Context, e *model.AggregatedEvent, r solution.DetectionResult) {
+	r.NormalizeEvidence()
+	if r.Incomplete {
+		p.incomplete.Add(1)
+	}
+	if r.Severity < p.minAlertLevel || ctx.Err() != nil || p.printer == nil {
+		return
+	}
+	if r.DetectedAt.IsZero() {
+		r.DetectedAt = time.Now()
+	}
+	if out, ok := p.printer.(solution.ResultPrinter); ok {
+		out.PrintResult(ctx, e, r)
+	} else {
+		p.printer.Print(ctx, e, r.Message, r.Severity, r.Category)
 	}
 }

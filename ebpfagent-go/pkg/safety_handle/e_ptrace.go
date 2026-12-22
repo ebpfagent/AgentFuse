@@ -3,7 +3,6 @@ package safety_handle
 
 import (
 	"context"
-	"strings"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
@@ -27,7 +26,7 @@ func (p *PtraceDetect) Solve(_ context.Context, e *model.AggregatedEvent) (solut
 		return solution.SevInfo, ""
 	}
 	for _, dbg := range p.debuggers {
-		if strings.Contains(e.Comm, dbg) {
+		if e.Comm == dbg {
 			return solution.SevInfo, ""
 		}
 	}

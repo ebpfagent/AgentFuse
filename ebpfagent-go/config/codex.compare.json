@@ -1,0 +1,5 @@
+[
+  {"max_tokens":60000,"max_new_tokens":60000,"cycle_repeats":2},
+  {"max_tokens":1000000,"max_new_tokens":30000,"cycle_repeats":3},
+  {"max_tokens":2000000,"max_new_tokens":60000,"cycle_repeats":4}
+]

@@ -54,6 +54,9 @@ func (m *runtimeManager) resume(cmd ResumeCommand) (RuntimePause, error) {
 		return RuntimePause{}, errors.New("bounded reference required")
 	}
 	p, ok := m.paused[cmd.Scope]
+	if p.Automatic {
+		return p, errEvidence
+	}
 	if !ok || m.pending[cmd.Scope] || p.ID != cmd.PauseID || p.Revision != cmd.Revision || p.State != "paused" {
 		return p, errCircuitConflict
 	}
@@ -113,13 +116,18 @@ func (m *runtimeManager) reconcile(c Correction) error {
 // independent deadline watchdog. A crashed/abandoned probe never frees a permit.
 func (m *runtimeManager) expireLocked() error {
 	for key, p := range m.paused {
-		if p.State != "half_open" || m.now().Before(p.Expires) || p.ProbeAttempt != "" {
+		if p.State != "half_open" || m.now().Before(p.Expires) || p.ProbeAttempt != "" && !p.AwaitingEvidence {
 			continue
 		}
 		p.State = "paused"
 		p.Revision++
 		p.At = m.now()
 		p.Reason = "probe_not_started"
+		if p.AwaitingEvidence {
+			p.Reason = "verification_timeout"
+			p.ProbeAttempt = ""
+			p.AwaitingEvidence = false
+		}
 		p.Expires = time.Time{}
 		if err := m.ledger.pauseRuntime(p); err != nil {
 			return err

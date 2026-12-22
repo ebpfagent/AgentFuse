@@ -46,6 +46,30 @@ func sendJSON(w http.ResponseWriter, value any) {
 
 func (g *gateway) managementRoutes(mux *http.ServeMux) {
 	if g.config.Recovery.AdminTokenEnv != "" {
+		mux.HandleFunc("GET /wallet/progress/{session}", g.manage(func(w http.ResponseWriter, r *http.Request) {
+			session := r.PathValue("session")
+			status := g.runtime.status(session)
+			task, err := g.ledger.taskStatus(session)
+			if err != nil || task == nil {
+				writeError(w, 404, "task_unavailable")
+				return
+			}
+			sendJSON(w, struct {
+				Task    *TaskStatus   `json:"task"`
+				Runtime RuntimeStatus `json:"runtime"`
+			}{task, status})
+		}))
+		mux.HandleFunc("POST /wallet/progress", g.manage(func(w http.ResponseWriter, r *http.Request) {
+			var e ProgressEvidence
+			if !managementJSON(w, r, &e) {
+				return
+			}
+			if err := g.runtime.progress(e); err != nil {
+				writeError(w, 409, err.Error())
+				return
+			}
+			sendJSON(w, map[string]bool{"recorded": true})
+		}))
 		mux.HandleFunc("GET /wallet/runtime", g.manage(func(w http.ResponseWriter, r *http.Request) {
 			s, err := g.ledger.Status()
 			if err != nil {

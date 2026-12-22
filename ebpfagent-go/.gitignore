@@ -40,3 +40,28 @@ __pycache__/
 *.sock
 *.log
 /tmp/
+
+# 故障实验、平台测试脚本和验证报告
+/cmd/wallet-chaos/
+/scripts/wallet/macos-check.sh
+/docs/event-engine.md
+/docs/wallet-chaos.md
+/docs/codex-native.md
+*.bench
+
+# 命令行程序和本地打包结果
+/ebpfagent
+/wallet-chaos
+/wallet-codex
+/ebpfagent-darwin-*.tar.gz
+/ebpfagent-darwin-*.tar.gz.sha256
+/dist/
+
+# 本地凭证和临时状态
+/config/*.local.json
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*

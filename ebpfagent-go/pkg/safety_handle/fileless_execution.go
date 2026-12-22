@@ -27,7 +27,7 @@ func (f *FileExecution) Solve(_ context.Context, e *model.AggregatedEvent) (solu
 		return solution.SevInfo, ""
 	}
 	if e.Path == "" {
-		return solution.SevHigh, "无文件执行：进程执行但未记录文件路径"
+		return solution.SevInfo, "执行路径缺失，无法判断执行方式"
 	}
 	return solution.SevInfo, ""
 }

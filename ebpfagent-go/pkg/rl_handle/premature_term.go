@@ -1,11 +1,8 @@
-// 提前终止检测
 package rl_handle
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log"
 	"sync"
 	"time"
 
@@ -13,69 +10,70 @@ import (
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
-var ErrPrematureTerm = errors.New("agent 可能处于等待或静默")
+var ErrPrematureTerm = errors.New("未观察到新的进程事件，任务状态未知")
 
-// 跟踪每个agent的最后活跃时间，若超过静默阈值仍未产生新事件则告警
+type activity struct {
+	sync.Mutex
+	seen map[model.Subject]time.Time
+}
+
 type PrematureTermDetector struct {
-	mu            sync.Mutex
-	mapper        solution.AgentMapper
-	lastSeen      map[string]time.Time // agentKey -> last event time
+	shards        [windowShards]activity
 	silenceThresh time.Duration
-	checkInterval time.Duration
 }
 
-func NewPrematureTermDetector(mapper solution.AgentMapper, silenceSec int) *PrematureTermDetector {
-	thresh := 30 * time.Second
-	if silenceSec > 0 {
-		thresh = time.Duration(silenceSec) * time.Second
+func NewPrematureTermDetector(_ solution.AgentMapper, seconds int) *PrematureTermDetector {
+	if seconds <= 0 {
+		seconds = 30
 	}
-	return &PrematureTermDetector{
-		mapper:        mapper,
-		lastSeen:      make(map[string]time.Time),
-		silenceThresh: thresh,
-		checkInterval: 10 * time.Second,
+	p := &PrematureTermDetector{silenceThresh: time.Duration(seconds) * time.Second}
+	for i := range p.shards {
+		p.shards[i].seen = make(map[model.Subject]time.Time)
 	}
+	return p
 }
 
-func (p *PrematureTermDetector) Init(ctx context.Context) error {
-	go p.backgroundCheck(ctx)
+// The main status ticker owns expiry. No detached logging goroutine.
+func (p *PrematureTermDetector) Init(context.Context) error { return nil }
+func (p *PrematureTermDetector) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	k := e.Subject()
+	if !k.Valid() {
+		return nil
+	}
+	s := &p.shards[k.Hash()%windowShards]
+	s.Lock()
+	defer s.Unlock()
+	if _, ok := s.seen[k]; !ok && len(s.seen) >= detectorStateLimit/windowShards {
+		return insufficient("silence.capacity", ErrWindowCapacity)
+	}
+	s.seen[k] = solution.Arrival(ctx)
 	return nil
 }
 
-func (p *PrematureTermDetector) DealEvent(_ context.Context, e *model.AggregatedEvent) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	agentKey := fmt.Sprintf("%s:%d", e.Comm, e.PID)
-	makeRoom(p.lastSeen, agentKey)
-	p.lastSeen[agentKey] = time.Now()
-	return nil
-}
-
-// 定期检查是否有agent异常静默，通过日志输出告警
-func (p *PrematureTermDetector) backgroundCheck(ctx context.Context) {
-	ticker := time.NewTicker(p.checkInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			p.mu.Lock()
-			now := time.Now()
-			var silenced []string
-			for agentKey, last := range p.lastSeen {
-				if now.Sub(last) > p.silenceThresh {
-					silenced = append(silenced, agentKey)
-				}
+func (p *PrematureTermDetector) Check(now time.Time, emit func(model.Subject, solution.DetectionResult)) {
+	for i := range p.shards {
+		s := &p.shards[i]
+		var idle []model.Subject
+		s.Lock()
+		for k, at := range s.seen {
+			if now.Sub(at) >= p.silenceThresh {
+				idle = append(idle, k)
+				delete(s.seen, k)
 			}
-			for _, key := range silenced {
-				delete(p.lastSeen, key)
-				err := fmt.Errorf("%w: agent=%s 异常静默超过%v, 任务状态未知", ErrPrematureTerm, key, p.silenceThresh)
-				log.Printf("%v", err)
-			}
-			p.mu.Unlock()
-		case <-ctx.Done():
-			return
+		}
+		s.Unlock()
+		for _, k := range idle {
+			emit(k, solution.DetectionResult{RuleID: "process.silence", Cause: ErrPrematureTerm, Category: solution.AlertLogic, Severity: solution.SevLow, Message: ErrPrematureTerm.Error(), Window: p.silenceThresh, DetectedAt: now})
 		}
 	}
+}
+
+func (*PrematureTermDetector) DetectorID() string { return "silence" }
+
+func (p *PrematureTermDetector) Interrupt(e *model.AggregatedEvent, _ solution.EvidenceReason, _ time.Time) {
+	k := e.Subject()
+	s := &p.shards[k.Hash()%windowShards]
+	s.Lock()
+	delete(s.seen, k)
+	s.Unlock()
 }

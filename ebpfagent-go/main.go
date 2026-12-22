@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/alert"
@@ -16,6 +19,7 @@ import (
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/repo/maprepo"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
+	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -31,93 +35,143 @@ func main() {
 	if err != nil {
 		log.Fatalf("加载配置失败: %v", err)
 	}
-	log.Printf("Agent ID: %s", cfg.Agent.ID)
+	// Surface a broken stdout pipe as a counted write failure.
+	signal.Ignore(syscall.SIGPIPE)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runStream(ctx, cfg, os.Stdin); err != nil && !errors.Is(err, context.Canceled) {
+		log.Fatal(err)
+	}
+}
 
-	// 解析最低告警等级
+// Poll before reading so cancellation also interrupts an idle stdin pipe.
+// ReadBatches buffers the input, so polling is per buffer refill.
+type streamFile struct {
+	ctx context.Context
+	f   *os.File
+}
+
+func (r streamFile) wait(events int16) error {
+	fds := []unix.PollFd{{Fd: int32(r.f.Fd()), Events: events}}
+	for r.ctx.Err() == nil {
+		n, err := unix.Poll(fds, 100)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	return r.ctx.Err()
+}
+
+func (r streamFile) Read(b []byte) (int, error) {
+	if err := r.wait(unix.POLLIN); err != nil {
+		return 0, err
+	}
+	return r.f.Read(b)
+}
+
+// Only the alert worker writes stdout. Keep each pipe write within Linux
+// PIPE_BUF so an unconsumed stdout can be interrupted between writes.
+func (r streamFile) Write(b []byte) (int, error) {
+	written := 0
+	for len(b) > 0 {
+		if err := r.wait(unix.POLLOUT); err != nil {
+			return written, err
+		}
+		n, err := r.f.Write(b[:min(len(b), 4096)])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		b = b[n:]
+	}
+	return written, nil
+}
+
+func runStream(ctx context.Context, cfg *settings.Config, input *os.File) error {
 	minSev := parseSeverity(cfg.Allow.MinAlertSeverity)
-
-	// 隔离层：默认用内存map（单机部署），未来可切换Redis
-	var mapper solution.AgentMapper
-	mapper = maprepo.New()
-
-	// Redis 后端（多机部署时取消注释）：
-	// redisMapper, err := redisrepo.New(&cfg.Redis)
-	// if err != nil {
-	// 	log.Fatalf("redis连接失败: %v", err)
-	// }
-	// mapper = redisMapper
-
+	mapper := maprepo.NewWithTTL(time.Duration(cfg.Agent.CleanupMinutes) * time.Minute)
+	defer mapper.Shutdown(context.Background())
+	log.Println("当前协议未提供 read/write/ptrace，停用 IO 频率、进程内存读写与 ptrace 规则。openat 只表示打开尝试，路径缺失仅统计证据不足。")
 	// 注册单事件安全检测器
 	solvers := []solution.Solver{
 		safety_handle.NewDealShell(cfg.Allow.ShellProcesses),
-		safety_handle.NewFileExecution(),
-		safety_handle.NewPtraceDetect(cfg.Allow.Debuggers),
 		safety_handle.NewPreloadDetect(),
 		safety_handle.NewPrivilegeEsc(),
 		safety_handle.NewProcAccess(),
-		safety_handle.NewProcInject(),
 		safety_handle.NewSudoOver(cfg.Allow.PackageManagers),
 		safety_handle.NewSensitiveFile(),
 		safety_handle.NewWorkspaceViolation(cfg.Allow.Workspace, cfg.Allow.TempDirs, cfg.Allow.AllowedDeleters),
-		safety_handle.NewEmptyFileIO(),
 	}
 
 	// 逻辑检测器
-	dealers := []solution.Dealwith{
-		rl_handle.NewNetWorker(&cfg.Detect),
-		rl_handle.NewWaste(&cfg.Detect),
-		rl_handle.NewIOWaste(&cfg.Detect),
-		rl_handle.NewPrematureTermDetector(mapper, cfg.Allow.SilenceThresholdSec),
+	silence := rl_handle.NewPrematureTermDetector(mapper, cfg.Allow.SilenceThresholdSec)
+	network := rl_handle.NewNetWorker(&cfg.Detect)
+	operations := rl_handle.NewRepeatedOperation(&cfg.Detect)
+	dealers := []solution.Dealwith{network, operations,
+		silence,
 	}
 
 	if cfg.Pipeline.PromptContext {
 		dealers = append(dealers, rl_handle.NewGoalAnchor(mapper, cfg.Allow.MaxDeviations), rl_handle.NewInfoVerifier(mapper))
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	defer mapper.Shutdown(context.Background())
 	for _, d := range dealers {
 		if err := d.Init(ctx); err != nil {
-			log.Fatalf("初始化检测器失败: %v", err)
+			return fmt.Errorf("初始化检测器失败: %w", err)
 		}
 	}
-
-	// 告警输出
-	printer := alert.NewConsolePrinter()
-
-	// 组装管线
-	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev, cfg.Pipeline.Workers, cfg.Pipeline.PromptContext)
-	defer pipe.Close()
-
-	events := make(chan model.AggregatedEvent, cfg.Pipeline.QueueSize)
-	ingressError := make(chan error, 1)
-	go func() {
-		defer close(events)
-		ingressError <- pipeline.ReadBatches(ctx, os.Stdin, cfg.Pipeline.MaxEventBytes, func(event model.AggregatedEvent) error {
+	opt := cfg.Pipeline
+	printer := alert.New(alert.Options{Writer: streamFile{ctx, os.Stdout}, JSON: opt.LogFormat == "json", QueueSize: opt.LogQueue, MaxStates: opt.AlertStates, Cooldown: opt.Cooldown, Recovery: opt.Recovery})
+	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev, opt.Workers, opt.PromptContext, pipeline.Options{Health: opt.Health, ReservedPercent: opt.ReservedPercent, QueueSize: opt.QueueSize, Timeout: opt.Timeout})
+	report := func() {
+		log.Printf("管线状态 %+v 日志状态 %+v 调度 %+v", pipe.Stats(), printer.Stats(), pipe.Schedule())
+		log.Printf("检测器健康 %+v 系统窗口 %+v 网络窗口 %+v", pipe.Health(), operations.Stats(), network.Stats())
+	}
+	monitor, stopMonitor := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		var last pipeline.Stats
+		var ticks int
+		for {
 			select {
-			case events <- event:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-	}()
-
-	log.Println("eBPF Agent 已启动，等待 stdin 事件输入...")
-	for {
-		select {
-		case evt, ok := <-events:
-			if !ok {
-				if err := <-ingressError; err != nil && !errors.Is(err, context.Canceled) {
-					log.Printf("事件输入终止: %v", err)
-				}
+			case <-monitor.Done():
 				return
+			case now := <-tick.C:
+				ticks++
+				s := pipe.Stats()
+				if ticks%10 == 0 || s.Backpressure != last.Backpressure || s.Queue > 0 || s.Failed != last.Failed || printer.Stats().Failures != 0 {
+					report()
+				}
+				last = s
+				silence.Check(now, func(k model.Subject, r solution.DetectionResult) {
+					if r.Severity >= minSev {
+						printer.PrintResult(monitor, &model.AggregatedEvent{PID: k.PID, Comm: k.Comm}, r)
+					}
+				})
 			}
-			pipe.ProcessEvent(ctx, &evt)
-		case <-ctx.Done():
-			return
 		}
+	})
+	log.Printf("已启动，分片数=%d 总队列容量=%d", opt.Workers, opt.QueueSize)
+	err := pipeline.ReadBatches(ctx, streamFile{ctx, input}, opt.MaxEventBytes, func(e model.AggregatedEvent) error { return pipe.Submit(ctx, e) })
+	pipe.Close()
+	stopMonitor()
+	wg.Wait()
+	printer.Close()
+	report()
+	if err != nil {
+		return fmt.Errorf("事件输入终止: %w", err)
 	}
+	if printer.Stats().Failures > 0 {
+		return errors.New("告警输出失败")
+	}
+	return ctx.Err()
 }
 
 // 从配置字符串解析严重度阈值

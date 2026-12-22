@@ -1,0 +1,61 @@
+# Local fixture only. This model and the prices are synthetic.
+scope: codex-local
+currency: USD
+ledger: ./tmp/progress-demo.db
+listen: 127.0.0.1:8765
+codex_responses: true
+upstreams:
+  responses: http://127.0.0.1:9000/v1/responses
+limit_micros: 1000000
+daily_limit_micros: 500000
+timezone: Asia/Shanghai
+projects:
+  demo: 500000
+sessions:
+  dev:
+    project: demo
+    task_id: task-001
+    check_id: TestBoundedProgress
+    check_package: github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/behavior
+    limit_micros: 200000
+    token_env: WALLET_CODEX_SESSION_TOKEN
+models:
+  demo:
+    price_revision: fixture-v1
+    input_micros_per_million: 1000000
+    cached_read_micros_per_million: 500000
+    output_micros_per_million: 1000000
+    input_token_bound: 10000
+    max_output_tokens: 512
+reservation:
+  mode: full
+runtime_protection:
+  on_limit: session
+detection:
+  window_seconds: 60
+  retry_failures: 3
+  repeat_requests: 5
+  max_requests_per_window: 35
+  tool_loop_repeats: 3
+  pause_failed_tool_loop: true
+
+progress:
+  cycle_repeats: 3
+  pause_on_cycle: false
+  max_cost_without_progress_micros: 50000
+  max_tokens_without_progress: 30000
+  same_failure_threshold: 8
+  context_growth_percent: 100
+  pause_on_stall: true
+  completed_retention_days: 7
+recovery:
+  automatic: true
+  admin_token_env: WALLET_ADMIN_TOKEN
+  cooldown: 5s
+  probe_timeout: 30s
+  probe_output_tokens: 128
+  probe_cost_micros: 50000
+  max_attempts_per_incident: 3
+  max_attempts_per_task: 5
+  max_recovery_tokens: 65536
+  max_recovery_cost_micros: 100000

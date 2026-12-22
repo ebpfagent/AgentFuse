@@ -1,4 +1,4 @@
-// 目标锚定注入 + 终局断言
+// Optional, explicit operation patterns and TLS fragment diagnostics.
 package rl_handle
 
 import (
@@ -7,17 +7,18 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
 var (
-	ErrGoalDeviation = errors.New("行为偏离预期目标")
-	ErrTaskViolation = errors.New("输出违反任务规范")
+	ErrGoalDeviation = errors.New("连续操作未匹配已注册的行为模式")
+	ErrTaskViolation = errors.New("响应片段为空，无法判断任务结果")
 )
 
-// 从隔离层读取agent的预期行为模式，比对实际事件是否偏离
+// Only explicitly registered patterns establish an expectation.
 type GoalAnchor struct {
 	mu     sync.Mutex
 	mapper solution.AgentMapper
@@ -41,61 +42,87 @@ func NewGoalAnchor(mapper solution.AgentMapper, maxDev int) *GoalAnchor {
 
 func (g *GoalAnchor) Init(_ context.Context) error { return nil }
 
-// 注入目标锚定（event.Comm即agent 标识），
-// 比对事件行为是否偏离隔离层中记录的预期prompt
 func (g *GoalAnchor) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
-	repo, err := g.mapper.Get(ctx, e.Comm, e.PID)
-	if err != nil || repo == nil {
-		return nil // 首次出现，尚无目标可锚定
-	}
-
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	agentKey := fmt.Sprintf("%s:%d", e.Comm, e.PID)
-
-	// 如果这个agent还没有预期模式，用当前行为的指纹作为它的初始基准
-	if _, exists := g.expectedPatterns[agentKey]; !exists {
-		currentBehavior := extractBehaviorKeywords(e)
-		makeRoom(g.expectedPatterns, agentKey)
-		g.expectedPatterns[agentKey] = []string{currentBehavior}
-		// 第一次放行
+	if !e.Subject().Valid() {
 		return nil
 	}
-
-	if repo.Prompt != "" && e.EventType == 6 && e.SSLDirection == model.SSLDirResponse {
-		// 剔除空白字符后检查响应内容
-		if len(strings.TrimSpace(e.SSLData)) == 0 {
-			return fmt.Errorf("%w: agent=%s 输出为空，任务执行失败", ErrTaskViolation, e.Comm)
+	if e.EventType == 6 {
+		if e.SSLDirection != model.SSLDirResponse || len(strings.TrimSpace(e.SSLData)) > 0 {
+			return nil
 		}
+		repo, err := g.mapper.Get(ctx, e.Comm, e.PID)
+		if err != nil {
+			return err
+		}
+		if repo != nil && repo.Prompt != "" {
+			r := insufficient("context.empty_response", ErrTaskViolation)
+			r.Category = solution.AlertLogic
+			return r
+		}
+		return nil
 	}
-
-	// 如果agent有已记录的预期模式，比对当前行为
-	if patterns, exists := g.expectedPatterns[agentKey]; exists {
-		// 提取当前事件的行为特征作为关键词
-		currentBehavior := extractBehaviorKeywords(e)
-		if !matchesAnyPattern(currentBehavior, patterns) {
-			makeRoom(g.deviationCount, agentKey)
-
-			g.deviationCount[agentKey]++
-			if g.deviationCount[agentKey] >= g.maxDeviations {
-				return fmt.Errorf("%w: agent=%s 当前行为=%s 不在预期模式中",
-					ErrGoalDeviation, e.Comm, currentBehavior)
-			}
-		}
+	if e.SyscallName() == "unknown" || (e.Path == "" && e.DstIP == "") {
+		return nil
+	}
+	key := fmt.Sprintf("%s:%d", e.Comm, e.PID)
+	g.mu.Lock()
+	patterns := g.expectedPatterns[key]
+	g.mu.Unlock()
+	if len(patterns) == 0 {
+		return nil
+	}
+	matched := matchesAnyPattern(ctx, extractBehaviorKeywords(e), patterns)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if current := g.expectedPatterns[key]; len(current) == 0 || &current[0] != &patterns[0] {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if matched {
+		delete(g.deviationCount, key)
+		return nil
+	}
+	// A counter can exist only for a registered key.
+	if g.deviationCount[key] < g.maxDeviations {
+		g.deviationCount[key]++
+	}
+	if g.deviationCount[key] >= g.maxDeviations {
+		r := result("context.pattern", ErrGoalDeviation, uint64(g.deviationCount[key]), uint64(g.maxDeviations), 0)
+		r.Category = solution.AlertLogic
+		return r
 	}
 	return nil
 }
 
 // 注册agent的预期行为模式
-func (g *GoalAnchor) RegisterExpected(agentKey string, patterns []string) {
+func (g *GoalAnchor) RegisterExpected(agentKey string, patterns []string) error {
+	if len(agentKey) > 160 || len(patterns) > 64 {
+		return errors.New("goal pattern limit exceeded")
+	}
+	for _, p := range patterns {
+		if len(p) > 4096 {
+			return errors.New("goal pattern length exceeded")
+		}
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	makeRoom(g.expectedPatterns, agentKey)
-	g.expectedPatterns[agentKey] = patterns
+	if len(patterns) == 0 {
+		delete(g.expectedPatterns, agentKey)
+		delete(g.deviationCount, agentKey)
+		return nil
+	}
+	if _, ok := g.expectedPatterns[agentKey]; !ok && len(g.expectedPatterns) >= detectorStateLimit {
+		return ErrWindowCapacity
+	}
+	g.expectedPatterns[agentKey] = append([]string(nil), patterns...)
+	delete(g.deviationCount, agentKey)
+	return nil
 }
 
-// 微观操作指纹（prompt）
+// Match system operations without inspecting prompt content.
 func extractBehaviorKeywords(e *model.AggregatedEvent) string {
 	parts := []string{e.SyscallName()}
 	if e.Path != "" {
@@ -107,11 +134,22 @@ func extractBehaviorKeywords(e *model.AggregatedEvent) string {
 	return strings.Join(parts, "|")
 }
 
-func matchesAnyPattern(behavior string, patterns []string) bool {
+func matchesAnyPattern(ctx context.Context, behavior string, patterns []string) bool {
 	for _, p := range patterns {
+		if ctx.Err() != nil {
+			return false
+		}
 		if strings.Contains(behavior, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func (*GoalAnchor) DetectorID() string { return "goal" }
+
+func (g *GoalAnchor) Interrupt(e *model.AggregatedEvent, _ solution.EvidenceReason, _ time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.deviationCount, fmt.Sprintf("%s:%d", e.Comm, e.PID))
 }

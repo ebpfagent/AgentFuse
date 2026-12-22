@@ -51,10 +51,13 @@ func modifyWalletResponse(response *http.Response, run *runningRequest, protocol
 		model = req.model
 	}
 	var reply providerReply
+	if req.restricted && !validProbeResponse(raw, false) {
+		return &upstreamRejection{http.StatusBadGateway, "recovery_response_rejected"}
+	}
 	if json.Unmarshal(raw, &reply) == nil {
 		if u, ok := reply.usage(protocol, model); ok {
 			if cost, ok := u.amount(req.price, protocol); ok {
-				run.update(RuntimeReport{ReportedInput: u.totalInput(), ReportedOutput: u.Output, EstimatedTokens: u.Output, EstimatedCost: cost, StreamBytes: int64(len(raw))})
+				run.update(RuntimeReport{ReportedInput: u.totalInput(), CachedInput: u.Read, ReportedOutput: u.Output, EstimatedTokens: u.Output, EstimatedCost: cost, StreamBytes: int64(len(raw))})
 				if err := run.accountProgress(); err != nil {
 					return err
 				}

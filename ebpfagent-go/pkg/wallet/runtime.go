@@ -35,6 +35,7 @@ type runtimeManager struct {
 }
 
 type runningRequest struct {
+	taskStopReason                                    string
 	manager                                           *runtimeManager
 	ctx                                               context.Context
 	cancel                                            context.CancelCauseFunc
@@ -88,6 +89,7 @@ func newRuntimeManager(l *Ledger) (*runtimeManager, error) {
 			changed = true
 		}
 		if p.State == "half_open" {
+			p.AwaitingEvidence = false
 			p.State = "paused"
 			p.Revision++
 			p.At = m.now()
@@ -133,6 +135,13 @@ func (m *runtimeManager) start(ctx context.Context, session string, req prepared
 				m.mu.Unlock()
 				return nil, errScopePaused
 			}
+			if (p.Automatic || req.restricted) && (len(probes) != 0 || !p.Automatic || !req.restricted || key != "session/"+session) {
+				m.mu.Unlock()
+				return nil, errProbeRequired
+			}
+			if p.Automatic {
+				isProbe = true
+			}
 			if !isProbe || p.ProbeAttempt != "" {
 				m.mu.Unlock()
 				return nil, errProbeRequired
@@ -140,7 +149,7 @@ func (m *runtimeManager) start(ctx context.Context, session string, req prepared
 			probes = append(probes, p)
 		}
 	}
-	if isProbe && len(probes) == 0 {
+	if (isProbe || req.restricted) && len(probes) == 0 {
 		m.mu.Unlock()
 		return nil, errProbeRequired
 	}
@@ -174,16 +183,24 @@ func (m *runtimeManager) start(ctx context.Context, session string, req prepared
 	amount := base + margin
 	id := newID()
 	policy := attempt{Ceiling: ceiling, Margin: margin, RetainBound: incremental && m.ledger.cfg.Reservation.RetainBound}
-	err := m.ledger.reservePolicy(id, req.model, req.price, amount, session, policy, func(tx *bolt.Tx) error { return claimProbes(tx, id, probes) })
+	var taskStopReason string
+	err := m.ledger.reservePolicy(id, req.model, req.price, amount, session, policy, func(tx *bolt.Tx, a *attempt) error {
+		if err := claimProbes(tx, id, probes); err != nil {
+			return err
+		}
+		var err error
+		taskStopReason, err = m.ledger.captureTask(tx, a, id, req, req.restricted)
+		return err
+	})
 	if err != nil {
 		m.mu.Unlock()
-		if !errors.Is(err, errBudget) && !errors.Is(err, errGatewayPaused) && !errors.Is(err, errCircuitConflict) && !isLiabilityGate(err) {
+		if !errors.Is(err, errRecoveryLimit) && !errors.Is(err, errTaskFinished) && !errors.Is(err, errBudget) && !errors.Is(err, errGatewayPaused) && !errors.Is(err, errCircuitConflict) && !isLiabilityGate(err) {
 			m.storageFailed()
 		}
 		return nil, err
 	}
 	child, cancel := context.WithCancelCause(ctx)
-	r := &runningRequest{manager: m, ctx: child, cancel: cancel, watchStop: make(chan struct{}), watchDone: make(chan struct{}), probes: probes,
+	r := &runningRequest{manager: m, taskStopReason: taskStopReason, ctx: child, cancel: cancel, watchStop: make(chan struct{}), watchDone: make(chan struct{}), probes: probes,
 		incremental: incremental, reserved: amount, reservedTokens: outputReserve, ceiling: ceiling, output: req.output, price: req.price, margin: margin,
 		report: RuntimeReport{ID: id, Session: session, Project: project, Started: m.now().UTC(), Limits: limits, Reserved: amount, ReservationCeiling: ceiling, Probe: len(probes) > 0}}
 	for _, p := range probes {
@@ -264,6 +281,7 @@ func (r *runningRequest) stop(reason, action string) {
 	}
 	at := m.now().UTC()
 	p := RuntimePause{ID: newID(), Revision: 1, State: "paused", Scope: scope, Attempt: r.report.ID, Reason: reason, At: at}
+	p.Automatic = m.ledger.cfg.Recovery.Automatic && m.ledger.cfg.Sessions[r.report.Session].TaskID != "" && scope == "session/"+r.report.Session && (reason == "failed_tool_loop" || reason == "stalled_task" || reason == "corroborated_cycle")
 	newPause := false
 	if scope != "" {
 		if _, ok := m.paused[scope]; !ok {
@@ -342,8 +360,14 @@ func (r *runningRequest) complete(amount int64, breach bool) error {
 		return nil
 	}
 	err := m.ledger.settleWith(r.report.ID, amount, "provider_usage_priced", breach, func(tx *bolt.Tx) error {
+		if err := m.ledger.recordTokens(tx, r.report, amount, r.price.OutputRate); err != nil {
+			return err
+		}
 		if breach {
 			return nil
+		}
+		if len(r.probes) == 1 && r.probes[0].Automatic {
+			return m.probation(tx, r)
 		}
 		return closeProbes(tx, r.report.ID, r.probes)
 	})
@@ -355,6 +379,11 @@ func (r *runningRequest) complete(amount int64, breach bool) error {
 		}
 		if !breach {
 			for _, p := range r.probes {
+				if p.Automatic {
+					m.paused[p.Scope] = r.probes[0]
+					m.emitLocked(r.probes[0], "half_open")
+					continue
+				}
 				delete(m.paused, p.Scope)
 				p.State = "closed"
 				m.emitLocked(p, "closed")
@@ -377,6 +406,7 @@ func (r *runningRequest) update(report RuntimeReport) {
 	r.report.EstimatedCost = report.EstimatedCost
 	r.report.ReportedOutput = report.ReportedOutput
 	r.report.ReportedInput = report.ReportedInput
+	r.report.CachedInput = report.CachedInput
 	r.report.TextBytes = report.TextBytes
 	r.report.StreamBytes = report.StreamBytes
 	r.report.RepeatCount = report.RepeatCount
@@ -438,7 +468,10 @@ func (r *runningRequest) finish() {
 	if !r.dispatched {
 		releaseErr = m.ledger.releaseBeforeSend(report.ID)
 	}
-	probeErr := r.failProbesLocked(report.Reason)
+	var probeErr error
+	if !r.done || !r.report.Settled || r.report.Reason != "" {
+		probeErr = r.failProbesLocked(report.Reason)
+	}
 	err := m.ledger.saveRuntime(report)
 	if r.liabilityPending {
 		m.pendingLiabilities--

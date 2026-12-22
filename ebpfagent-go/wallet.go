@@ -23,18 +23,26 @@ import (
 
 func runWallet(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: wallet {observe|gateway|guard|status|attempts|reconcile|clear-halt|incidents|resume|resume-runtime|doctor|replay|validate|ledger-stats|ledger-compact} -config PATH")
+		return errors.New("usage: wallet {observe|gateway|codex-config|verify-go|guard|status|attempts|reconcile|clear-halt|incidents|resume|resume-runtime|doctor|replay|validate|ledger-stats|ledger-compact} -config PATH")
 	}
 	mode := args[0]
 	flags := flag.NewFlagSet("wallet "+mode, flag.ContinueOnError)
 	path := flags.String("config", "config/wallet.yml", "wallet YAML config")
 	online := flags.Bool("online", false, "use authenticated live gateway management API")
 	var checkMode, after, runtimeScope, pauseID, output string
+	var model, session string
 	var apply bool
 	var pauseRevision uint64
 	var limit int
 	var correction wallet.Correction
 	switch mode {
+	case "verify-go":
+		checkMode = "gateway"
+		flags.StringVar(&session, "session", "", "wallet session bound to the trusted Go check")
+	case "codex-config":
+		checkMode = "gateway"
+		flags.StringVar(&model, "model", "", "model ID from wallet pricing")
+		flags.StringVar(&session, "session", "", "configured wallet session")
 	case "doctor", "validate":
 		flags.StringVar(&checkMode, "mode", "gateway", "validate gateway, guard or observe config")
 	case "attempts":
@@ -82,8 +90,19 @@ func runWallet(args []string) error {
 	if err != nil {
 		return err
 	}
+	if mode == "codex-config" {
+		profile, err := cfg.CodexConfig(model, session)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Print(profile)
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if mode == "verify-go" {
+		return verifyGo(ctx, cfg, session, os.Stdin)
+	}
 	if *online {
 		return walletOnline(ctx, cfg, mode, after, limit, correction, wallet.ResumeCommand{Scope: runtimeScope, PauseID: pauseID, Revision: pauseRevision, Reference: correction.Reference})
 	}
@@ -266,16 +285,26 @@ func walletOnline(ctx context.Context, cfg wallet.Config, mode, after string, li
 	default:
 		return errors.New("online supports status, attempts, reconcile and resume-runtime")
 	}
+	raw, err := managementCall(ctx, cfg.Listen, token, path, method, payload)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(raw)
+	return err
+}
+
+func managementCall(ctx context.Context, addr, token, path, method string, payload any) ([]byte, error) {
 	var body []byte
+	var err error
 	if payload != nil {
 		body, err = json.Marshal(payload)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, "http://"+cfg.Listen+path, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("X-Wallet-Admin-Token", token)
 	request.Header.Set("Content-Type", "application/json")
@@ -285,19 +314,18 @@ func walletOnline(ctx context.Context, cfg wallet.Config, mode, after string, li
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 2<<20))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("management HTTP %d: %s", response.StatusCode, raw)
+		return nil, fmt.Errorf("management HTTP %d: %s", response.StatusCode, raw)
 	}
 	if !json.Valid(raw) {
-		return errors.New("invalid management response")
+		return nil, errors.New("invalid management response")
 	}
-	_, err = os.Stdout.Write(raw)
-	return err
+	return raw, nil
 }

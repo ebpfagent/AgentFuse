@@ -12,19 +12,23 @@ import (
 var runtimePauses = []byte("runtime-pauses-v1")
 
 type RuntimePause struct {
-	ID           string    `json:"pause_id"`
-	Revision     uint64    `json:"revision"`
-	State        string    `json:"state"`
-	ProbeAttempt string    `json:"probe_attempt,omitempty"`
-	Expires      time.Time `json:"expires_at,omitempty"`
-	Reference    string    `json:"reference,omitempty"`
-	Scope        string    `json:"scope"`
-	Attempt      string    `json:"attempt_id"`
-	Reason       string    `json:"reason"`
-	At           time.Time `json:"at"`
+	Automatic        bool      `json:"automatic,omitempty"`
+	AwaitingEvidence bool      `json:"awaiting_evidence,omitempty"`
+	Tries            int       `json:"recovery_attempts,omitempty"`
+	ID               string    `json:"pause_id"`
+	Revision         uint64    `json:"revision"`
+	State            string    `json:"state"`
+	ProbeAttempt     string    `json:"probe_attempt,omitempty"`
+	Expires          time.Time `json:"expires_at,omitempty"`
+	Reference        string    `json:"reference,omitempty"`
+	Scope            string    `json:"scope"`
+	Attempt          string    `json:"attempt_id"`
+	Reason           string    `json:"reason"`
+	At               time.Time `json:"at"`
 }
 
 type RuntimeReport struct {
+	CachedInput        int64         `json:"cached_input_tokens,omitempty"`
 	Reserved           int64         `json:"reserved_micros"`
 	ReservationCeiling int64         `json:"reservation_ceiling_micros"`
 	TopUps             int           `json:"topups"`
@@ -103,6 +107,13 @@ func (l *Ledger) ResumeRuntime(scope, reference string) error {
 		b := tx.Bucket(runtimePauses)
 		if b == nil || b.Get([]byte(scope)) == nil {
 			return errors.New("runtime scope is not paused")
+		}
+		p, err := readPause(tx, scope)
+		if err != nil {
+			return err
+		}
+		if p.Automatic {
+			return errEvidence
 		}
 		if err := l.checkResumeBudget(tx, t, scope); err != nil {
 			return err

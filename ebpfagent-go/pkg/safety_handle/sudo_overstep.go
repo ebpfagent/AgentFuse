@@ -3,6 +3,7 @@ package safety_handle
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
@@ -35,7 +36,7 @@ func (s *SudoOver) Name() string { return "SudoOver" }
 // 仅write/unlinkat触发Critical；读取sudoers是sudo/visudo等工具的常见行为
 // 包管理器和配置管理工具读取sudoers属于正常运维操作，放行
 func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	pathname := e.Path
+	pathname := filepath.Clean(e.Path)
 	if pathname == "" {
 		return solution.SevInfo, ""
 	}
@@ -63,7 +64,7 @@ func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.
 
 	// 包管理器和配置管理工具对sudoers的访问是正常的
 	for _, pm := range s.packageManagers {
-		if strings.Contains(e.Comm, pm) {
+		if e.Comm == pm {
 			if sys == "read" || sys == "openat" {
 				return solution.SevInfo, ""
 			}
@@ -71,11 +72,11 @@ func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.
 	}
 
 	if sys == "write" || sys == "unlinkat" {
-		return solution.SevCritical, "对sudo配置文件的写入/删除操作"
+		return solution.SevCritical, "尝试写入或删除 sudo 配置文件"
 	}
 	// 非包管理器的读取（sudo命令本身每次执行都会读取）
 	if sys == "read" || sys == "openat" {
-		return solution.SevLow, "对sudo配置文件的读取操作"
+		return solution.SevLow, "尝试访问 sudo 配置文件"
 	}
-	return solution.SevMedium, "对sudo配置文件的非预期访问"
+	return solution.SevInfo, ""
 }

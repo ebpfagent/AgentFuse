@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 package agentplugin
 
 import (
@@ -9,7 +11,7 @@ import (
 	"os"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/internal/peeruid"
 )
 
 type UnixController struct{ Path string }
@@ -22,18 +24,11 @@ func (u UnixController) Apply(ctx context.Context, command Command) (Receipt, er
 	}
 	defer connection.Close()
 	conn := connection.(*net.UnixConn)
-	raw, err := conn.SyscallConn()
+	uid, err := peeruid.Read(conn)
 	if err != nil {
 		return receipt, err
 	}
-	var peer *unix.Ucred
-	var credentialErr error
-	if err = raw.Control(func(fd uintptr) {
-		peer, credentialErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil {
-		return receipt, err
-	}
-	if credentialErr != nil || peer == nil || peer.Uid != uint32(os.Geteuid()) {
+	if uid != uint32(os.Geteuid()) {
 		return receipt, errors.New("agent controller peer must have the same UID")
 	}
 	deadline := time.Now().Add(5 * time.Second)

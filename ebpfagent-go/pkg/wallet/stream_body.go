@@ -43,14 +43,15 @@ func (r *observedReader) Read(p []byte) (int, error) {
 }
 
 type guardedStream struct {
-	body     *onceBody
-	reader   *observedReader
-	scanner  *bufio.Scanner
-	request  *runningRequest
-	meter    streamMeter
-	pending  []byte
-	terminal bool
-	outcome  *sample
+	restricted bool
+	body       *onceBody
+	reader     *observedReader
+	scanner    *bufio.Scanner
+	request    *runningRequest
+	meter      streamMeter
+	pending    []byte
+	terminal   bool
+	outcome    *sample
 }
 
 func newGuardedStream(body *onceBody, r *runningRequest, kind provider, req preparedRequest, outcome *sample) *guardedStream {
@@ -61,7 +62,7 @@ func newGuardedStream(body *onceBody, r *runningRequest, kind provider, req prep
 	reader := &observedReader{body: body, request: r}
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, min(4096, r.report.Limits.EventBytes)), r.report.Limits.EventBytes)
-	return &guardedStream{body: body, reader: reader, scanner: scanner, request: r,
+	return &guardedStream{restricted: req.restricted, body: body, reader: reader, scanner: scanner, request: r,
 		outcome: outcome, meter: streamMeter{usage: streamUsage{protocol: kind, model: model}, price: req.price, limits: r.report.Limits, requestOutput: req.output}}
 }
 
@@ -109,6 +110,9 @@ func (s *guardedStream) nextEvent() error {
 			continue
 		}
 		if data.Len() > 0 {
+			if s.restricted && !validProbeResponse(data.Bytes(), true) {
+				return s.fail("recovery_response_rejected")
+			}
 			reason, err := s.meter.observe(data.Bytes())
 			s.meter.report.StreamBytes = s.reader.total
 			s.request.update(s.meter.report)

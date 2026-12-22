@@ -89,3 +89,52 @@ func (a AlertType) String() string {
 type Printer interface {
 	Print(ctx context.Context, e *model.AggregatedEvent, reason string, sev Severity, alertType AlertType)
 }
+
+// DetectionResult implements error for compatibility with Dealwith. Plain
+// errors are detector faults. A joined error may carry both kinds.
+type DetectionResult struct {
+	Level               EvidenceLevel
+	Status              EvidenceStatus
+	Reasons             []EvidenceReason
+	Measurement         Measurement
+	UpperBound          uint64
+	Target              uint64 // Process-local opaque fingerprint, never a raw file path or endpoint.
+	RuleID              string
+	Category            AlertType
+	Severity            Severity
+	Message             string
+	Observed, Threshold uint64
+	Window              time.Duration
+	Evidence            []Evidence
+	DetectedAt          time.Time
+	Incomplete          bool
+	Cause               error
+}
+
+type Evidence struct {
+	Kind  string `json:"kind"`
+	Value uint64 `json:"value"`
+}
+
+func (r *DetectionResult) Error() string { return r.Message }
+func (r *DetectionResult) Unwrap() error { return r.Cause }
+
+type ResultPrinter interface {
+	PrintResult(context.Context, *model.AggregatedEvent, DetectionResult)
+}
+
+// Arrival uses the local monotonic clock at submission, never kernel time.
+type EventContext struct {
+	context.Context
+	Arrival time.Time
+}
+
+func Arrival(ctx context.Context) time.Time {
+	if c, ok := ctx.(*EventContext); ok {
+		return c.Arrival
+	}
+	if c, ok := ctx.(interface{ ArrivalTime() time.Time }); ok {
+		return c.ArrivalTime()
+	}
+	return time.Now()
+}

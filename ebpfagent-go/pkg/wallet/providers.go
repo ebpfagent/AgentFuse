@@ -59,20 +59,26 @@ type chatRequest struct {
 	Temperature *float64 `json:"temperature,omitempty"`
 }
 
-type responsesRequest struct {
+type responsesBase struct {
 	Model        string          `json:"model"`
 	Input        json.RawMessage `json:"input"`
 	Instructions string          `json:"instructions,omitempty"`
 	MaxOutput    *int64          `json:"max_output_tokens,omitempty"`
 	Stream       bool            `json:"stream,omitempty"`
 	Store        *bool           `json:"store,omitempty"`
-	Tools        []struct {
-		Type string `json:"type"`
-		functionDefinition
-	} `json:"tools,omitempty"`
-	ToolChoice  string   `json:"tool_choice,omitempty"`
-	Parallel    *bool    `json:"parallel_tool_calls,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
+	ToolChoice   string          `json:"tool_choice,omitempty"`
+	Parallel     *bool           `json:"parallel_tool_calls,omitempty"`
+	Temperature  *float64        `json:"temperature,omitempty"`
+}
+
+type responseFunction struct {
+	Type string `json:"type"`
+	functionDefinition
+}
+
+type responsesRequest struct {
+	responsesBase
+	Tools []responseFunction `json:"tools,omitempty"`
 }
 
 type claudeRequest struct {
@@ -94,18 +100,26 @@ type claudeRequest struct {
 }
 
 type preparedRequest struct {
-	model  string
-	stream bool
-	output int64
-	body   []byte
-	price  Price
+	steps          []toolStep
+	restricted     bool
+	responsesInput json.RawMessage
+	model          string
+	stream         bool
+	output         int64
+	body           []byte
+	price          Price
 }
 
 func (p provider) prepare(reader io.Reader, prices map[string]Price) (preparedRequest, string) {
+	return p.prepareProfile(reader, prices, false)
+}
+
+func (p provider) prepareProfile(reader io.Reader, prices map[string]Price, codex bool) (preparedRequest, string) {
 	var req any
 	var model string
 	var stream bool
 	var output **int64
+	var input json.RawMessage
 	switch p {
 	case chatAPI:
 		r := &chatRequest{}
@@ -129,6 +143,15 @@ func (p provider) prepare(reader io.Reader, prices map[string]Price) (preparedRe
 		}
 		req, model, stream = r, r.Model, r.Stream
 	case responsesAPI:
+		if codex {
+			r := &codexRequest{}
+			if !decodeRequest(reader, r) || !r.valid() {
+				return preparedRequest{}, "unsupported_codex_request"
+			}
+			req, model, stream, output = r, r.Model, r.Stream, &r.MaxOutput
+			input = r.Input
+			break
+		}
 		r := &responsesRequest{}
 		if !decodeRequest(reader, r) || !validResponsesInput(r.Input) || !toolChoice(r.ToolChoice) {
 			return preparedRequest{}, "unsupported_responses_request"
@@ -139,6 +162,7 @@ func (p provider) prepare(reader io.Reader, prices map[string]Price) (preparedRe
 			}
 		}
 		req, model, stream, output = r, r.Model, r.Stream, &r.MaxOutput
+		input = r.Input
 	case messagesAPI:
 		r := &claudeRequest{}
 		if !decodeRequest(reader, r) || !validClaudeMessages(r.Messages) ||
@@ -171,7 +195,7 @@ func (p provider) prepare(reader io.Reader, prices map[string]Price) (preparedRe
 	if err != nil {
 		return preparedRequest{}, "invalid_request"
 	}
-	return preparedRequest{model: model, stream: stream, output: **output, price: price, body: raw}, ""
+	return preparedRequest{model: model, stream: stream, output: **output, price: price, body: raw, responsesInput: input}, ""
 }
 
 func decodeRequest(reader io.Reader, dst any) bool {
@@ -253,40 +277,49 @@ func validText(raw json.RawMessage, types ...string) bool {
 
 func isString(raw json.RawMessage) bool { return len(raw) > 0 && raw[0] == '"' }
 
+type responseItem struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments *string         `json:"arguments"`
+	Output    json.RawMessage `json:"output"`
+}
+
 func validResponsesInput(raw json.RawMessage) bool {
 	if isString(raw) {
 		return true
 	}
-	var items []struct {
-		Type      string          `json:"type"`
-		Role      string          `json:"role"`
-		Content   json.RawMessage `json:"content"`
-		CallID    string          `json:"call_id"`
-		Name      string          `json:"name"`
-		Arguments *string         `json:"arguments"`
-		Output    json.RawMessage `json:"output"`
-	}
+	var items []responseItem
 	if !decodeRequest(bytes.NewReader(raw), &items) || len(items) == 0 {
 		return false
 	}
 	for _, i := range items {
-		switch i.Type {
-		case "", "message":
-			if i.Role != "user" && i.Role != "assistant" && i.Role != "developer" && i.Role != "system" ||
-				!validText(i.Content, "input_text", "output_text") || i.CallID != "" || i.Name != "" || i.Arguments != nil || len(i.Output) != 0 {
-				return false
-			}
-		case "function_call":
-			if !validID(i.CallID) || !validID(i.Name) || i.Arguments == nil || i.Role != "" || len(i.Content) != 0 || len(i.Output) != 0 {
-				return false
-			}
-		case "function_call_output":
-			if !validID(i.CallID) || !validText(i.Output, "input_text") || i.Role != "" || len(i.Content) != 0 || i.Name != "" || i.Arguments != nil {
-				return false
-			}
-		default:
+		if !i.valid() {
 			return false
 		}
+	}
+	return true
+}
+
+func (i responseItem) valid() bool {
+	switch i.Type {
+	case "", "message":
+		if i.Role != "user" && i.Role != "assistant" && i.Role != "developer" && i.Role != "system" ||
+			!validText(i.Content, "input_text", "output_text") || i.CallID != "" || i.Name != "" || i.Arguments != nil || len(i.Output) != 0 {
+			return false
+		}
+	case "function_call":
+		if !validID(i.CallID) || !validID(i.Name) || i.Arguments == nil || i.Role != "" || len(i.Content) != 0 || len(i.Output) != 0 {
+			return false
+		}
+	case "function_call_output":
+		if !validID(i.CallID) || !validText(i.Output, "input_text") || i.Role != "" || len(i.Content) != 0 || i.Name != "" || i.Arguments != nil {
+			return false
+		}
+	default:
+		return false
 	}
 	return true
 }

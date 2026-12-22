@@ -112,6 +112,7 @@ func (m *streamMeter) observe(raw []byte) (string, error) {
 		estimated = max(estimated, m.usage.usage.Output+m.limits.estimate(m.textBytes-m.lastUsageBytes))
 		u := m.usage.usage
 		m.report.ReportedOutput, m.report.ReportedInput = u.Output, u.totalInput()
+		m.report.CachedInput = u.Read
 		u.Output = min(estimated, maxTokens)
 		cost, _ = u.amount(m.price, m.usage.protocol)
 	}

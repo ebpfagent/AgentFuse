@@ -40,6 +40,11 @@ func (c *ReservationOptions) validate() error {
 }
 
 type RecoveryConfig struct {
+	Automatic         bool   `yaml:"automatic"`
+	IncidentAttempts  int    `yaml:"max_attempts_per_incident"`
+	TaskAttempts      int    `yaml:"max_attempts_per_task"`
+	TaskCost          int64  `yaml:"max_recovery_cost_micros"`
+	TaskTokens        int64  `yaml:"max_recovery_tokens"`
 	Cooldown          string `yaml:"cooldown"`
 	cooldown          time.Duration
 	AdminTokenEnv     string `yaml:"admin_token_env"`

@@ -3,6 +3,7 @@ package safety_handle
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
@@ -17,8 +18,12 @@ type WorkspaceViolation struct {
 func (s *WorkspaceViolation) Name() string { return "WorkspaceViolation" }
 
 func NewWorkspaceViolation(workspace string, tempDirs []string, allowlist []string) *WorkspaceViolation {
-	dirs := []string{workspace}
-	dirs = append(dirs, tempDirs...)
+	dirs := make([]string, 0, 1+len(tempDirs))
+	for _, dir := range append([]string{workspace}, tempDirs...) {
+		if filepath.IsAbs(dir) {
+			dirs = append(dirs, filepath.Clean(dir))
+		}
+	}
 
 	defaults := []string{"logrotate", "systemd-tmpfiles", "cron", "apt", "yum", "dnf"}
 	return &WorkspaceViolation{
@@ -27,8 +32,8 @@ func NewWorkspaceViolation(workspace string, tempDirs []string, allowlist []stri
 	}
 }
 
-func (w *WorkspaceViolation) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	if e.SyscallName() != "unlinkat" || e.Path == "" {
+func (w *WorkspaceViolation) Solve(ctx context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
+	if e.SyscallName() != "unlinkat" || !filepath.IsAbs(e.Path) {
 		return solution.SevInfo, ""
 	}
 
@@ -41,8 +46,12 @@ func (w *WorkspaceViolation) Solve(_ context.Context, e *model.AggregatedEvent) 
 	}
 
 	// 检查是否在允许目录内
-	for _, dir := range w.allowedDirs {
-		if strings.HasPrefix(e.Path, dir) {
+	path := filepath.Clean(e.Path)
+	for i, dir := range w.allowedDirs {
+		if i%32 == 0 && ctx.Err() != nil {
+			return solution.SevInfo, ""
+		}
+		if dir == "/" || path == dir || (len(path) > len(dir) && path[len(dir)] == '/' && strings.HasPrefix(path, dir)) {
 			return solution.SevInfo, ""
 		}
 	}
@@ -50,10 +59,10 @@ func (w *WorkspaceViolation) Solve(_ context.Context, e *model.AggregatedEvent) 
 	// 检查是否删除了系统关键目录
 	criticalDirs := []string{"/etc/", "/bin/", "/sbin/", "/lib/", "/usr/bin/", "/root/"}
 	for _, cd := range criticalDirs {
-		if strings.HasPrefix(e.Path, cd) {
-			return solution.SevCritical, "删除系统关键目录文件"
+		if strings.HasPrefix(path, cd) {
+			return solution.SevCritical, "尝试删除系统关键目录文件"
 		}
 	}
 
-	return solution.SevLow, "工作区外的文件删除操作"
+	return solution.SevLow, "尝试删除工作区外的文件"
 }

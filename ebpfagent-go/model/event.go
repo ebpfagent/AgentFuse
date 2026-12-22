@@ -1,5 +1,7 @@
 package model
 
+import "hash/maphash"
+
 // 事件
 type AggregatedEvent struct {
 	PID         uint32 `json:"pid"`
@@ -40,3 +42,17 @@ func (e *AggregatedEvent) SyscallName() string {
 	}
 	return "unknown"
 }
+
+// Subject denotes an observed process, not a session. The wire format has
+// no start time, so reuse of the same PID and comm remains ambiguous.
+type Subject struct {
+	Comm string
+	PID  uint32
+}
+
+func (e *AggregatedEvent) Subject() Subject { return Subject{e.Comm, e.PID} }
+func (s Subject) Valid() bool               { return s.Comm != "" && s.PID != 0 }
+
+var seed = maphash.MakeSeed()
+
+func (s Subject) Hash() uint64 { return maphash.Comparable(seed, s) }

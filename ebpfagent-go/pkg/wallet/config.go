@@ -20,6 +20,8 @@ const (
 
 // Config binds one wallet to an explicitly managed scope and currency.
 type Config struct {
+	// CodexResponses enables the restricted Codex exec request profile.
+	CodexResponses bool `yaml:"codex_responses"`
 	// ClaudeCodeText opts into a deliberately restricted, non-thinking CLI profile.
 	ClaudeCodeText bool               `yaml:"claude_code_text"`
 	Reservation    ReservationOptions `yaml:"reservation"`
@@ -41,6 +43,7 @@ type Config struct {
 	Projects       map[string]int64   `yaml:"projects"`
 	Sessions       map[string]Session `yaml:"sessions"`
 	Detection      DetectionConfig    `yaml:"detection"`
+	Progress       ProgressConfig     `yaml:"progress"`
 	Routes         map[string]string  `yaml:"upstreams"`
 	ControlVersion int                `yaml:"control_version"`
 	ControlPeerUID *uint32            `yaml:"control_peer_uid"`
@@ -51,10 +54,13 @@ type Config struct {
 
 // Session is bound to a trusted configuration, not a request-supplied project.
 type Session struct {
-	Project  string          `yaml:"project"`
-	Limit    int64           `yaml:"limit_micros"`
-	TokenEnv string          `yaml:"token_env"`
-	Runtime  *RuntimeOptions `yaml:"runtime_protection"`
+	TaskID       string          `yaml:"task_id"`
+	CheckID      string          `yaml:"check_id"`
+	CheckPackage string          `yaml:"check_package"`
+	Project      string          `yaml:"project"`
+	Limit        int64           `yaml:"limit_micros"`
+	TokenEnv     string          `yaml:"token_env"`
+	Runtime      *RuntimeOptions `yaml:"runtime_protection"`
 }
 
 // Price uses millionths of the wallet currency per million tokens.
@@ -137,6 +143,9 @@ func (c *Config) validate(mode string) error {
 	if err := c.Detection.validate(); err != nil {
 		return err
 	}
+	if err := c.validateProgress(); err != nil {
+		return err
+	}
 	baseLimits, err := runtimeLimits(c.Runtime, nil)
 	if err != nil {
 		return err
@@ -155,6 +164,9 @@ func (c *Config) validate(mode string) error {
 	}
 	switch mode {
 	case "gateway":
+		if (c.CodexResponses || c.Detection.ToolLoopRepeats > 0) && c.endpoint("responses") == "" {
+			return errors.New("Codex and tool loop detection require a responses upstream")
+		}
 		host, _, err := net.SplitHostPort(c.Listen)
 		if err != nil || !net.ParseIP(host).IsLoopback() {
 			return errors.New("listen must use a loopback IP and port")

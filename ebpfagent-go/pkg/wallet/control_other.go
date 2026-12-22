@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package wallet
 
@@ -8,5 +8,5 @@ import (
 )
 
 func verifyPeer(_ *net.UnixConn, _ uint32) error {
-	return errors.New("verifying the control socket peer requires Linux")
+	return errors.New("control socket peer verification requires Linux or macOS")
 }

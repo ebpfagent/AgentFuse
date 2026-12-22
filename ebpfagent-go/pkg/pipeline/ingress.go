@@ -17,7 +17,12 @@ func ReadBatches(ctx context.Context, input io.Reader, maxEvent int, emit func(m
 		return errors.New("event size limit must be positive")
 	}
 	r := bufio.NewReader(input)
+	// Unmarshal copies string fields. Only the bounded frame buffer is reused.
+	raw := make([]byte, 0, min(maxEvent, 1024))
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ch, err := nextJSONByte(r)
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -42,7 +47,7 @@ func ReadBatches(ctx context.Context, input io.Reader, maxEvent int, emit func(m
 			if ch != '{' {
 				return errors.New("expected JSON event object")
 			}
-			raw, err := nextEvent(r, maxEvent)
+			raw, err = nextEvent(r, maxEvent, raw[:0])
 			if err != nil {
 				return err
 			}
@@ -74,9 +79,8 @@ func ReadBatches(ctx context.Context, input io.Reader, maxEvent int, emit func(m
 	}
 }
 
-func nextEvent(r *bufio.Reader, limit int) ([]byte, error) {
-	raw := make([]byte, 1, min(limit, 1024))
-	raw[0] = '{'
+func nextEvent(r *bufio.Reader, limit int, raw []byte) ([]byte, error) {
+	raw = append(raw, '{')
 	depth, quoted, escape := 1, false, false
 	for depth > 0 {
 		if len(raw) == limit {

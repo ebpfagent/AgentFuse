@@ -71,6 +71,9 @@ func NewGateway(cfg Config, ledger *Ledger) (http.Handler, error) {
 			return nil, errors.New("management and session tokens must be distinct")
 		}
 	}
+	if err := ledger.prepareTasks(&g.detector.key); err != nil {
+		return nil, err
+	}
 	mux := http.NewServeMux()
 	g.managementRoutes(mux)
 	var enabled []string
@@ -122,6 +125,11 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request, enabled []strin
 		})
 		findings = slices.DeleteFunc(findings, func(f Finding) bool { return f.Session != session })
 	}
+	task, err := g.ledger.taskStatus(session)
+	if err != nil {
+		writeError(w, 503, "checkpoint_unavailable")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
@@ -130,7 +138,8 @@ func (g *gateway) status(w http.ResponseWriter, r *http.Request, enabled []strin
 		Admission string        `json:"admission_coverage"`
 		Findings  []Finding     `json:"findings"`
 		Runtime   RuntimeStatus `json:"runtime"`
-	}{s, enabled, "requests_through_this_gateway", findings, g.runtime.status(session)})
+		Task      *TaskStatus   `json:"task,omitempty"`
+	}{s, enabled, "requests_through_this_gateway", findings, g.runtime.status(session), task})
 }
 
 func (g *gateway) forward(w http.ResponseWriter, r *http.Request, protocol provider, endpoint string, prices map[string]Price) {
@@ -178,17 +187,37 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, protocol provi
 		writeError(w, 400, "invalid_probe_header")
 		return
 	}
-	if isProbe {
+	auto := protocol == responsesAPI && g.config.Recovery.Automatic && g.runtime.autoReady(session)
+	if isProbe || auto {
 		prices = maps.Clone(prices)
 		for model, price := range prices {
 			price.OutputBound = min(price.OutputBound, g.config.Recovery.ProbeOutputTokens)
 			prices[model] = price
 		}
 	}
-	request, reason := protocol.prepare(bytes.NewReader(raw), prices)
+	request, reason := protocol.prepareProfile(bytes.NewReader(raw), prices, g.config.CodexResponses)
 	if reason != "" {
 		writeError(w, http.StatusBadRequest, reason)
 		return
+	}
+	if g.config.Detection.ToolLoopRepeats > 0 || g.config.Sessions[session].TaskID != "" {
+		request.steps = g.detector.toolSteps(request.responsesInput)
+	}
+	if auto {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(request.body, &obj) != nil {
+			writeError(w, 400, "invalid_recovery_request")
+			return
+		}
+		delete(obj, "tools")
+		delete(obj, "parallel_tool_calls")
+		obj["tool_choice"] = json.RawMessage(`"none"`)
+		request.body, err = json.Marshal(obj)
+		if err != nil {
+			writeError(w, 400, "invalid_recovery_request")
+			return
+		}
+		request.restricted = true
 	}
 	if !g.detector.canStart(session, time.Now()) {
 		writeError(w, http.StatusTooManyRequests, "request_rate_limit")
@@ -214,6 +243,8 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, protocol provi
 			writeError(w, http.StatusServiceUnavailable, err.Error())
 		case errors.Is(err, errBudget):
 			writeError(w, statusBudget, "budget_exhausted")
+		case errors.Is(err, errRecoveryLimit), errors.Is(err, errTaskFinished):
+			writeError(w, http.StatusConflict, err.Error())
 		case errors.Is(err, errProbeRequired):
 			writeError(w, http.StatusServiceUnavailable, "half_open_probe_required_or_busy")
 		case errors.Is(err, errProbeLimits):
@@ -234,6 +265,15 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request, protocol provi
 		g.detector.record(session, outcome)
 	}()
 	w.Header().Set("X-Wallet-Attempt", run.report.ID)
+	if !auto && (g.detector.checkLoop(session, request.steps, time.Now()) || run.taskStopReason != "") {
+		reason := "failed_tool_loop"
+		if run.taskStopReason != "" {
+			reason = run.taskStopReason
+		}
+		run.stop(reason, "session")
+		writeError(w, http.StatusConflict, reason)
+		return
+	}
 	// One request-scoped proxy keeps cancellation and response hooks isolated.
 	proxy := httputil.ReverseProxy{
 		Transport:     g.transport,

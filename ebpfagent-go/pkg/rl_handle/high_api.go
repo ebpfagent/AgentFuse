@@ -1,74 +1,47 @@
-// 高频网络连接检测
 package rl_handle
 
 import (
 	"context"
 	"errors"
-	"sync"
+	"hash/maphash"
+	"net/netip"
 	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
-var ErrHighAPICalls = errors.New("高频网络连接")
+var ErrHighConnections = errors.New("同一目标的网络连接尝试次数超过阈值")
+var ErrHighAPICalls = ErrHighConnections
 
-// 监测每个进程在固定时间窗口内的连接频率，
-// 超过阈值则判定为资源异常
 type NetWorker struct {
-	mu         sync.Mutex
-	windows    map[string]connectionWindow
-	maxCalls   int
-	windowSize time.Duration
-}
-
-type connectionWindow struct {
-	started time.Time
-	count   uint64
-	alerted bool
+	*windows
+	repeat int
 }
 
 func NewNetWorker(cfg *settings.DetectConfig) *NetWorker {
-	dur, _ := time.ParseDuration(cfg.ResourceWindow)
-	if dur == 0 {
-		dur = 10 * time.Second
-	}
-	return &NetWorker{
-		windows:    make(map[string]connectionWindow),
-		maxCalls:   cfg.MaxAPICalls,
-		windowSize: dur,
-	}
+	return &NetWorker{newWindows(cfg.ResourceWindow), cfg.MaxAPICalls}
 }
 
-func (nw *NetWorker) Init(_ context.Context) error { return nil }
-
-// 按事件发生次数累加计数，窗口内超阈值则返回错误
-func (nw *NetWorker) DealEvent(_ context.Context, e *model.AggregatedEvent) error {
-	if e.SyscallName() != "connect" || nw.maxCalls <= 0 {
+func (w *NetWorker) Init(context.Context) error { return nil }
+func (w *NetWorker) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	if e.SyscallName() != "connect" || w.repeat <= 0 {
 		return nil
 	}
-	nw.mu.Lock()
-	defer nw.mu.Unlock()
+	ip, err := netip.ParseAddr(e.DstIP)
+	if err != nil || e.DstPort == 0 || ip.IsUnspecified() {
+		w.Interrupt(e, solution.MissingField, solution.Arrival(ctx))
+		return insufficient("network.missing", errMissing)
+	}
+	key := maphash.Comparable(fingerprintSeed, netip.AddrPortFrom(ip.Unmap(), e.DstPort))
+	return w.windows.observe(e, solution.Arrival(ctx), key, limits{target: rule{"network.connect", ErrHighConnections, w.repeat}, strictTarget: true})
+}
 
-	agentID := e.Comm
+func (*NetWorker) DetectorID() string { return "network" }
 
-	w := nw.windows[agentID]
-	now := time.Now()
-	if now.Sub(w.started) > nw.windowSize {
-		w = connectionWindow{started: now}
+func (w *NetWorker) Interrupt(e *model.AggregatedEvent, reason solution.EvidenceReason, at time.Time) {
+	if e.SyscallName() == "connect" && w.repeat > 0 {
+		w.windows.Interrupt(e, reason, at)
 	}
-	if w.alerted {
-		return nil
-	}
-	if e.Count > uint64(nw.maxCalls)-w.count {
-		w.alerted = true
-	} else {
-		w.count += e.Count
-	}
-	makeRoom(nw.windows, agentID)
-	nw.windows[agentID] = w
-	if w.alerted {
-		return ErrHighAPICalls
-	}
-	return nil
 }

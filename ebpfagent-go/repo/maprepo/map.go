@@ -1,11 +1,12 @@
 package maprepo
 
 import (
+	"container/list"
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
@@ -14,158 +15,128 @@ const (
 	maxPerShard = 256
 )
 
-// 单个分片，独立锁避免全局停顿
-type shard struct {
-	mu   sync.RWMutex
-	data map[string]*solution.AgentRepository
+type entry struct {
+	solution.AgentRepository
+	position *list.Element
 }
 
-// 单实例部署，分片锁降低竞争
+type shard struct {
+	mu     sync.RWMutex
+	data   map[model.Subject]*entry
+	recent list.List
+}
+
 type Maprepo struct {
-	shards [numShards]*shard
-	ctx    context.Context
+	shards [numShards]shard
+	ttl    time.Duration
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
 
-// 过期条目清理
-func New() *Maprepo {
+func New() *Maprepo { return NewWithTTL(15 * time.Minute) }
+func NewWithTTL(ttl time.Duration) *Maprepo {
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Maprepo{
-		ctx:    ctx,
-		cancel: cancel,
-	}
+	m := &Maprepo{ttl: ttl, cancel: cancel}
 	for i := range m.shards {
-		m.shards[i] = &shard{data: make(map[string]*solution.AgentRepository)}
+		m.shards[i].data = make(map[model.Subject]*entry)
 	}
-	m.wg.Add(1)
-	go m.cleanupLoop(10 * time.Minute)
+	m.wg.Go(func() {
+		ticker := time.NewTicker(min(ttl, time.Minute))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.cleanExpired()
+			}
+		}
+	})
 	return m
 }
 
-// 组合agentID和PID为存储键
-func buildKey(agentID string, pid uint32) string {
-	return fmt.Sprintf("agent:%s:pid:%d", agentID, pid)
-}
-
-// 哈希选择分片
-func (m *Maprepo) getShard(key string) *shard {
-	var h uint32 = 2166136261
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= 16777619
+func buildKey(comm string, pid uint32) model.Subject { return model.Subject{Comm: comm, PID: pid} }
+func (m *Maprepo) getShard(k model.Subject) *shard   { return &m.shards[k.Hash()%numShards] }
+func (s *shard) remove(k model.Subject) {
+	if e := s.data[k]; e != nil {
+		s.recent.Remove(e.position)
+		delete(s.data, k)
 	}
-	return m.shards[h%numShards]
 }
 
-func (m *Maprepo) Isolation(_ context.Context, agentID string, pid uint32, prompt string, state int) error {
-	key := buildKey(agentID, pid)
-	s := m.getShard(key)
+func (m *Maprepo) Isolation(_ context.Context, comm string, pid uint32, prompt string, state int) error {
+	k := buildKey(comm, pid)
+	s := m.getShard(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	repo, exists := s.data[key]
-	if !exists {
+	now := time.Now()
+	e := s.data[k]
+	if e == nil {
 		if len(s.data) >= maxPerShard {
-			// Prefer the least recently active context when a shard is full.
-			var oldestKey string
-			var oldest time.Time
-			for candidate, entry := range s.data {
-				if oldestKey == "" || entry.LastActiveTime.Before(oldest) ||
-					(entry.LastActiveTime.Equal(oldest) && candidate < oldestKey) {
-					oldestKey, oldest = candidate, entry.LastActiveTime
-				}
-			}
-			delete(s.data, oldestKey)
+			pos := s.recent.Front()
+			old := pos.Value.(model.Subject)
+			e = s.data[old]
+			delete(s.data, old)
+			e.AgentRepository = solution.AgentRepository{}
+			pos.Value = k
+			s.recent.MoveToBack(pos)
+		} else {
+			e = &entry{position: s.recent.PushBack(k)}
 		}
-		repo = &solution.AgentRepository{}
-		s.data[key] = repo
+		s.data[k] = e
+	} else {
+		s.recent.MoveToBack(e.position)
+		if now.Sub(e.LastActiveTime) >= m.ttl {
+			e.Prompt = ""
+		}
 	}
-	repo.Prompt = prompt
-	repo.State = state
-	repo.LastActiveTime = time.Now()
+	// An ordinary event is a heartbeat, not a new prompt.
+	if prompt != "" {
+		e.Prompt = prompt
+	}
+	e.State = state
+	e.LastActiveTime = now
 	return nil
 }
 
-// 获取
-func (m *Maprepo) Get(_ context.Context, agentID string, pid uint32) (*solution.AgentRepository, error) {
-	key := buildKey(agentID, pid)
-	s := m.getShard(key)
+func (m *Maprepo) Get(_ context.Context, comm string, pid uint32) (*solution.AgentRepository, error) {
+	k := buildKey(comm, pid)
+	s := m.getShard(k)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	repo, exists := s.data[key]
-	if !exists {
+	e := s.data[k]
+	if e == nil || time.Since(e.LastActiveTime) >= m.ttl {
 		return nil, nil
 	}
-	snapshot := *repo
-	return &snapshot, nil
+	copy := e.AgentRepository
+	return &copy, nil
 }
 
-// 删除，防止oom
-func (m *Maprepo) Delete(_ context.Context, agentID string, pid uint32) error {
-	key := buildKey(agentID, pid)
-	s := m.getShard(key)
+func (m *Maprepo) Delete(_ context.Context, comm string, pid uint32) error {
+	k := buildKey(comm, pid)
+	s := m.getShard(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	delete(s.data, key)
+	s.remove(k)
 	return nil
 }
 
-// 关闭
-func (m *Maprepo) Shutdown(_ context.Context) error {
-	m.cancel()
-	m.wg.Wait()
-	return nil
-}
-
-// 分批逐分片清理，释放锁间隙避免长时间停顿
-func (m *Maprepo) cleanupLoop(interval time.Duration) {
-	defer m.wg.Done()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-m.ctx.Done():
-			return
-		case <-ticker.C:
-			m.cleanExpired()
-		}
-	}
-}
-
+func (m *Maprepo) Shutdown(context.Context) error { m.cancel(); m.wg.Wait(); return nil }
 func (m *Maprepo) cleanExpired() {
-	deadline := time.Now().Add(-15 * time.Minute)
-	for _, s := range m.shards {
-		// 先收集过期键，避免在持锁期间删除
-		var expired []string
-		s.mu.RLock()
-		for key, repo := range s.data {
-			if repo.LastActiveTime.Before(deadline) {
-				expired = append(expired, key)
-			}
-		}
-		s.mu.RUnlock()
-
-		if len(expired) == 0 {
-			continue
-		}
-
+	now := time.Now()
+	for i := range m.shards {
+		s := &m.shards[i]
 		s.mu.Lock()
-		for _, key := range expired {
-			// 二次确认，防止在RUnlock到Lock间隙中被重新激活
-			if repo, ok := s.data[key]; ok && repo.LastActiveTime.Before(deadline) {
-				delete(s.data, key)
+		for s.recent.Len() > 0 {
+			k := s.recent.Front().Value.(model.Subject)
+			if now.Sub(s.data[k].LastActiveTime) < m.ttl {
+				break
 			}
+			s.remove(k)
 		}
 		s.mu.Unlock()
-
-		select {
-		case <-m.ctx.Done():
-			return
-		default:
-		}
 	}
 }

@@ -1,91 +1,45 @@
-// 无意义底层文件读写
 package rl_handle
 
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync"
-	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
 var (
-	ErrIOCountExceeded = errors.New("窗口内IO次数超过限制")
-	ErrTotalIOExceeded = errors.New("总IO次数超过限制")
+	ErrIOCountExceeded = errors.New("窗口内同一文件连续同类 IO 次数达到阈值")
+	ErrTotalIOExceeded = errors.New("窗口内 IO 总次数达到阈值")
 )
 
-// 记录单个agent在时间窗口内的I/O操作次数
-type IOWindow struct {
-	StartTime              time.Time
-	IOCounts               int
-	TotalIO                int
-	AlreadySeriousAlerted  bool
-	AlreadyRepeatedAlerted bool
-}
-
-// 检测无意义重复文件读写造成的资源浪费
 type IOWaste struct {
-	mu          sync.Mutex
-	windows     map[string]*IOWindow
-	windowSize  time.Duration
-	maxIOCounts int
-	maxTotalIO  int
+	*windows
+	repeat, total int
 }
 
 func NewIOWaste(cfg *settings.DetectConfig) *IOWaste {
-	dur, _ := time.ParseDuration(cfg.ResourceWindow)
-	if dur == 0 {
-		dur = 10 * time.Second
-	}
-	return &IOWaste{
-		windows:     make(map[string]*IOWindow),
-		windowSize:  dur,
-		maxIOCounts: cfg.MaxIOCounts,
-		maxTotalIO:  cfg.MaxTotalIO,
-	}
+	return &IOWaste{newWindows(cfg.ResourceWindow), cfg.MaxIOCounts, cfg.MaxTotalIO}
 }
 
-func (l *IOWaste) Init(_ context.Context) error { return nil }
+func (w *IOWaste) Init(context.Context) error { return nil }
 
-// 统计read/write且有文件路径的事件，按Count累加
-func (l *IOWaste) DealEvent(_ context.Context, e *model.AggregatedEvent) error {
-	if e.SyscallName() != "read" && e.SyscallName() != "write" {
+func (w *IOWaste) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	return w.ObserveIO(ctx, e, e.SyscallName())
+}
+
+// ObserveIO is for sources that actually identify read/write. The current
+// numeric protocol supplies neither operation.
+func (w *IOWaste) ObserveIO(ctx context.Context, e *model.AggregatedEvent, op string) error {
+	if op != "read" && op != "write" {
 		return nil
 	}
 	if e.Path == "" {
-		return nil
+		w.windows.Interrupt(e, solution.MissingField, solution.Arrival(ctx))
+		return insufficient("io.missing", errMissing)
 	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	agentID := e.Comm
-	iw, exists := l.windows[agentID]
-	now := time.Now()
-
-	if !exists || now.Sub(iw.StartTime) > l.windowSize {
-		iw = &IOWindow{StartTime: now}
-		makeRoom(l.windows, agentID)
-		l.windows[agentID] = iw
-	}
-
-	// 按聚合事件中的次数累加
-	iw.IOCounts += int(e.Count)
-	iw.TotalIO += int(e.Count)
-
-	// 告警标记，每个条件只告警一次
-	if iw.IOCounts >= l.maxIOCounts && !iw.AlreadySeriousAlerted {
-		iw.AlreadySeriousAlerted = true
-		return fmt.Errorf("%w (%d)", ErrIOCountExceeded, iw.IOCounts)
-	}
-
-	if iw.TotalIO >= l.maxTotalIO && !iw.AlreadyRepeatedAlerted {
-		iw.AlreadyRepeatedAlerted = true
-		return fmt.Errorf("%w (%d)", ErrTotalIOExceeded, iw.TotalIO)
-	}
-
-	return nil
+	return w.windows.observe(e, solution.Arrival(ctx), fingerprint(op, e.Path), limits{run: rule{"io.repeated", ErrIOCountExceeded, w.repeat}, total: rule{"io.total", ErrTotalIOExceeded, w.total}})
 }
+
+func (*IOWaste) DetectorID() string { return "io" }

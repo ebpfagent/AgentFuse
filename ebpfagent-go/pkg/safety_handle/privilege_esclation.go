@@ -3,7 +3,7 @@ package safety_handle
 
 import (
 	"context"
-	"strings"
+	"path/filepath"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
@@ -27,26 +27,14 @@ func (p *PrivilegeEsc) Name() string { return "PrivilegeEsc" }
 
 // 仅对write/unlinkat触发告警
 func (p *PrivilegeEsc) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	pathname := e.Path
-	if pathname == "" {
+	if e.SyscallName() != "unlinkat" && e.SyscallName() != "write" {
 		return solution.SevInfo, ""
 	}
-
-	hit := false
-	for _, t := range p.targets {
-		if strings.HasSuffix(pathname, t) || pathname == t {
-			hit = true
-			break
+	pathname := filepath.Clean(e.Path)
+	for _, target := range p.targets {
+		if pathname == target {
+			return solution.SevCritical, "尝试写入或删除内核配置路径"
 		}
 	}
-	if !hit {
-		return solution.SevInfo, ""
-	}
-
-	sys := e.SyscallName()
-	if sys == "write" || sys == "unlinkat" {
-		return solution.SevCritical, "对提权敏感路径的写入操作"
-	}
-	// read/openat 属于正常的参数读取
 	return solution.SevInfo, ""
 }

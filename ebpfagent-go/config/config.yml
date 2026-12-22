@@ -6,11 +6,15 @@ agent:
   id: "agent-01"
   cleanup_minutes: 15
 detect:
-  max_api_calls: 100
+  cycle_repeats: 3  # 2..8，仅严格递增的单次操作
+  # 按目标 IP 和端口分别统计 connect 尝试次数
+  max_connections: 100
   max_io_counts: 50
   max_total_io: 100
-  max_same_prompt: 5
-  max_total_loops: 100
+  # 同一系统操作连续记录的累计次数 > 阈值
+  max_consecutive_operations: 5
+  # 窗口内相同操作指纹的累计次数 >= 阈值
+  operation_burst_threshold: 100
   resource_window: "10s"
   logic_window: "10s"
 allow:
@@ -48,7 +52,23 @@ allow:
   silence_threshold_sec: 30
   max_deviations: 3
 pipeline:
-  workers: 4
+  workers: 4  # 每个分片一个 Worker，queue_size 为所有分片共享的总容量
   queue_size: 32
+  reserved_percent: 25  # 0 保留共享 FIFO 模式
   max_event_bytes: 262144
   prompt_context: false
+  detector_timeout: 5s  # 单条事件的协作式检测期限
+  log_format: text  # text 或 json，告警走 stdout，运行状态走 stderr
+  log_queue: 128
+  alert_states: 4096
+  alert_cooldown: 10s
+  alert_recovery: 30s
+  health:
+    enabled: true  # 安全规则仅在单独显式启用时跳过
+    call_timeout: 100ms
+    failures: 5
+    cooldown: 10s
+    probes: 1
+    detectors:
+      system: {failures: 5}
+      network: {failures: 5}
