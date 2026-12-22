@@ -21,13 +21,15 @@ type InfoVerifier struct {
 	mu     sync.Mutex
 	mapper solution.AgentMapper
 	// 记录每个资源被哪些agent访问过
-	resourceAccess map[string][]string // resource -> []agentKey
+	resourceAccess map[string]resourceActors
 }
+
+type resourceActors struct{ first, last string }
 
 func NewInfoVerifier(mapper solution.AgentMapper) *InfoVerifier {
 	return &InfoVerifier{
 		mapper:         mapper,
-		resourceAccess: make(map[string][]string),
+		resourceAccess: make(map[string]resourceActors),
 	}
 }
 
@@ -47,23 +49,25 @@ func (v *InfoVerifier) DealEvent(ctx context.Context, e *model.AggregatedEvent) 
 	accessors := v.resourceAccess[resource]
 
 	// 第一个访问该资源的 agent，记录
-	if len(accessors) == 0 {
-		v.resourceAccess[resource] = []string{agentKey}
+	if accessors.first == "" {
+		makeRoom(v.resourceAccess, resource)
+		v.resourceAccess[resource] = resourceActors{first: agentKey, last: agentKey}
 		v.mu.Unlock()
 		return nil
 	}
 
 	// 同一agent重复访问，跳过
-	if accessors[len(accessors)-1] == agentKey {
+	if accessors.last == agentKey {
 		v.mu.Unlock()
 		return nil
 	}
 
 	// 有新访问先加入
-	v.resourceAccess[resource] = append(accessors, agentKey)
+	accessors.last = agentKey
+	v.resourceAccess[resource] = accessors
 
 	// 检查隔离层中是否记录了该资源的访问信息
-	prevAgent := accessors[0]
+	prevAgent := accessors.first
 	parts := strings.SplitN(prevAgent, ":", 2)
 	if len(parts) != 2 { // 格式异常，放弃本次检查，但记录当前访问者
 		v.mu.Unlock()

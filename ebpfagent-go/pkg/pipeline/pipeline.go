@@ -3,12 +3,14 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/rl_handle"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
@@ -28,18 +30,38 @@ type Pipeline struct {
 	dealers       []solution.Dealwith
 	printer       solution.Printer
 	minAlertLevel solution.Severity
+	jobs          chan func()
+	workers       sync.WaitGroup
+	promptContext bool
 }
 
 // 隔离存储
 func New(mapper solution.AgentMapper, printer solution.Printer,
-	solvers []solution.Solver, dealers []solution.Dealwith, minSev solution.Severity) *Pipeline {
-	return &Pipeline{
+	solvers []solution.Solver, dealers []solution.Dealwith, minSev solution.Severity, workers int, promptContext bool) *Pipeline {
+	p := &Pipeline{
 		mapper:        mapper,
 		solvers:       solvers,
 		dealers:       dealers,
 		printer:       printer,
 		minAlertLevel: minSev,
+		jobs:          make(chan func(), max(1, workers)),
+		promptContext: promptContext,
 	}
+	for range max(1, workers) {
+		p.workers.Go(func() {
+			for job := range p.jobs {
+				job()
+			}
+		})
+	}
+	return p
+
+}
+
+// Close waits for the workers. The caller stops submitting events before closing.
+func (p *Pipeline) Close() {
+	close(p.jobs)
+	p.workers.Wait()
 }
 
 // 处理聚合事件
@@ -56,8 +78,8 @@ func (p *Pipeline) processOnce(ctx context.Context, evt *model.AggregatedEvent) 
 	// SSL_write (direction=0) → Agent 发给大模型的 Prompt
 	// SSL_read  (direction=1) → 大模型返回的 Response
 	prompt := ""
-	if evt.EventType == 6 && evt.SSLDirection == model.SSLDirPrompt {
-		prompt = evt.SSLData
+	if p.promptContext && evt.EventType == 6 && evt.SSLDirection == model.SSLDirPrompt {
+		prompt = evt.SSLData[:min(len(evt.SSLData), 4096)]
 	}
 
 	// 隔离存储
@@ -65,45 +87,42 @@ func (p *Pipeline) processOnce(ctx context.Context, evt *model.AggregatedEvent) 
 		log.Printf("isolation error: %v", err)
 	}
 
-	// 目标锚定注入：从隔离层获取agent的原始目标
-	repo, _ := p.mapper.Get(ctx, evt.Comm, evt.PID)
-	if repo != nil && repo.Prompt != "" {
-		log.Printf("目标锚定: agent=%s goal=%s", evt.Comm, truncatePrompt(repo.Prompt, 80))
-	}
-
-	// 并行异常检测
+	// Events are processed in input order. The fixed worker pool handles independent detectors.
 	var wg sync.WaitGroup
 	errCh := make(chan pipelineResult, len(p.solvers)+len(p.dealers))
-
-	for _, solver := range p.solvers {
+	submit := func(run func()) {
 		wg.Add(1)
-		go func(s solution.Solver) {
+		select {
+		case p.jobs <- func() {
 			defer wg.Done()
-			sev, reason := s.Solve(ctx, evt)
-			if reason != "" && sev >= p.minAlertLevel {
-				select {
-				case errCh <- pipelineResult{alertType: solution.AlertSecurity, severity: sev, reason: reason}:
-				case <-ctx.Done():
+			defer func() {
+				if recover() != nil {
+					log.Print("event detector panicked")
 				}
+			}()
+			if ctx.Err() == nil {
+				run()
 			}
-		}(solver)
+		}:
+		case <-ctx.Done():
+			wg.Done()
+		}
 	}
-
-	for _, dealer := range p.dealers {
-		wg.Add(1)
-		go func(d solution.Dealwith) {
-			defer wg.Done()
-			if err := d.DealEvent(ctx, evt); err != nil {
-				select {
-				case errCh <- pipelineResult{
-					alertType: classifyDealwithError(err),
-					severity:  solution.SevMedium,
-					reason:    err.Error(),
-				}:
-				case <-ctx.Done():
-				}
+	for _, solver := range p.solvers {
+		submit(func() {
+			sev, reason := solver.Solve(ctx, evt)
+			if reason != "" && sev >= p.minAlertLevel && ctx.Err() == nil {
+				errCh <- pipelineResult{alertType: solution.AlertSecurity, severity: sev, reason: reason}
 			}
-		}(dealer)
+		})
+	}
+	for _, dealer := range p.dealers {
+		submit(func() {
+			err := dealer.DealEvent(ctx, evt)
+			if err != nil && solution.SevMedium >= p.minAlertLevel && ctx.Err() == nil {
+				errCh <- pipelineResult{alertType: classifyDealwithError(err), severity: solution.SevMedium, reason: err.Error()}
+			}
+		})
 	}
 
 	wg.Wait()
@@ -118,7 +137,7 @@ func (p *Pipeline) processOnce(ctx context.Context, evt *model.AggregatedEvent) 
 func classifyDealwithError(err error) solution.AlertType {
 	errStr := err.Error()
 	switch {
-	case strings.Contains(errStr, "API"), strings.Contains(errStr, "IO"),
+	case errors.Is(err, rl_handle.ErrHighAPICalls), strings.Contains(errStr, "API"), strings.Contains(errStr, "IO"),
 		strings.Contains(errStr, "frequency"), strings.Contains(errStr, "资源"):
 		return solution.AlertResource
 	case strings.Contains(errStr, "prompt"), strings.Contains(errStr, "loop"),
@@ -128,11 +147,4 @@ func classifyDealwithError(err error) solution.AlertType {
 	default:
 		return solution.AlertLogic
 	}
-}
-
-func truncatePrompt(prompt string, maxLen int) string {
-	if len(prompt) <= maxLen {
-		return prompt
-	}
-	return prompt[:maxLen] + "..."
 }

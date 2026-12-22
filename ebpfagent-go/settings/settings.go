@@ -8,10 +8,18 @@ import (
 )
 
 type Config struct {
-	Redis  RedisConfig  `yaml:"redis"`
-	Agent  AgentConfig  `yaml:"agent"`
-	Detect DetectConfig `yaml:"detect"`
-	Allow  AllowConfig  `yaml:"allow"`
+	Redis    RedisConfig    `yaml:"redis"`
+	Agent    AgentConfig    `yaml:"agent"`
+	Detect   DetectConfig   `yaml:"detect"`
+	Allow    AllowConfig    `yaml:"allow"`
+	Pipeline PipelineConfig `yaml:"pipeline"`
+}
+
+type PipelineConfig struct {
+	Workers       int  `yaml:"workers"`
+	QueueSize     int  `yaml:"queue_size"`
+	MaxEventBytes int  `yaml:"max_event_bytes"`
+	PromptContext bool `yaml:"prompt_context"`
 }
 
 // 连接参数
@@ -72,6 +80,20 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.Allow.MaxDeviations == 0 {
 		cfg.Allow.MaxDeviations = 3
+	}
+	if cfg.Pipeline.Workers == 0 {
+		cfg.Pipeline.Workers = 4
+	}
+	if cfg.Pipeline.QueueSize == 0 {
+		cfg.Pipeline.QueueSize = 32
+	}
+	if cfg.Pipeline.MaxEventBytes == 0 {
+		cfg.Pipeline.MaxEventBytes = 256 << 10
+	}
+	p := cfg.Pipeline
+	if p.Workers < 1 || p.Workers > 32 || p.QueueSize < 1 || p.QueueSize > 256 ||
+		p.MaxEventBytes < 1024 || p.MaxEventBytes > 1<<20 || p.QueueSize*p.MaxEventBytes > 32<<20 {
+		return nil, fmt.Errorf("invalid pipeline workers, queue size or frame size")
 	}
 	return &cfg, nil
 }

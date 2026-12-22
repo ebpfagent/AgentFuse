@@ -1,0 +1,54 @@
+# Illustrative model and price, for a local test upstream.
+scope: demo-project
+currency: USD
+limit_micros: 1000000
+warn_micros: 750000
+ledger: ./tmp/wallet-gateway.db
+listen: 127.0.0.1:8765
+upstream: http://127.0.0.1:9000/v1/chat/completions
+max_in_flight: 4
+models:
+  demo:
+    input_micros_per_million: 1000000
+    output_micros_per_million: 2000000
+    input_token_bound: 10000
+    max_output_tokens: 512
+# Enabled by default when this section is omitted. Currency micros, not dollars.
+runtime_protection:
+  enabled: true
+  per_request_cost_limit_micros: 100000
+  max_output_tokens: 8192
+  max_stream_duration: 180s
+  read_idle_timeout: 30s
+  max_stream_bytes: 8388608
+  max_sse_event_bytes: 262144
+  bytes_per_token: 3
+  safety_multiplier: 1.5
+  # No configured sessions: session/project action pauses the entire gateway.
+  on_limit: session
+  trend_window: 10s
+  max_burn_micros_per_second: 20000
+  repeat_block_bytes: 128
+  repeat_window_blocks: 64
+  repeat_threshold: 8
+
+# Full reservation remains the conservative default. Use incremental only for streams.
+reservation:
+  mode: full
+  initial_output_tokens: 256
+  step_output_tokens: 256
+  # 0 disables each optional gate. Full already reserves the configured ceiling.
+  cancellation_margin_micros: 0
+  retain_bound_on_cancel: false
+  max_unknown_attempts: 0
+  max_unknown_micros: 0
+  block_uncovered: false
+recovery:
+  # admin_token_env: WALLET_ADMIN_TOKEN
+  cooldown: 5s
+  probe_timeout: 30s
+  probe_output_tokens: 128
+  probe_cost_micros: 50000
+plugin:
+  enabled: false
+  event_capacity: 128

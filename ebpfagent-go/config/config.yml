@@ -47,3 +47,8 @@ allow:
   min_alert_severity: "low"
   silence_threshold_sec: 30
   max_deviations: 3
+pipeline:
+  workers: 4
+  queue_size: 32
+  max_event_bytes: 262144
+  prompt_context: false

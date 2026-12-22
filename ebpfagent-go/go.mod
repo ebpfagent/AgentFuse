@@ -4,6 +4,8 @@ go 1.26.1
 
 require (
 	github.com/redis/go-redis/v9 v9.21.0
+	go.etcd.io/bbolt v1.4.3
+	golang.org/x/sys v0.30.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 

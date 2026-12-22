@@ -9,7 +9,10 @@ import (
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
-const numShards = 16
+const (
+	numShards   = 16
+	maxPerShard = 256
+)
 
 // 单个分片，独立锁避免全局停顿
 type shard struct {
@@ -63,6 +66,18 @@ func (m *Maprepo) Isolation(_ context.Context, agentID string, pid uint32, promp
 
 	repo, exists := s.data[key]
 	if !exists {
+		if len(s.data) >= maxPerShard {
+			// Prefer the least recently active context when a shard is full.
+			var oldestKey string
+			var oldest time.Time
+			for candidate, entry := range s.data {
+				if oldestKey == "" || entry.LastActiveTime.Before(oldest) ||
+					(entry.LastActiveTime.Equal(oldest) && candidate < oldestKey) {
+					oldestKey, oldest = candidate, entry.LastActiveTime
+				}
+			}
+			delete(s.data, oldestKey)
+		}
 		repo = &solution.AgentRepository{}
 		s.data[key] = repo
 	}
@@ -83,7 +98,8 @@ func (m *Maprepo) Get(_ context.Context, agentID string, pid uint32) (*solution.
 	if !exists {
 		return nil, nil
 	}
-	return repo, nil
+	snapshot := *repo
+	return &snapshot, nil
 }
 
 // 删除，防止oom

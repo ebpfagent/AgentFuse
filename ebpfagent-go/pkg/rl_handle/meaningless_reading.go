@@ -68,6 +68,7 @@ func (l *IOWaste) DealEvent(_ context.Context, e *model.AggregatedEvent) error {
 
 	if !exists || now.Sub(iw.StartTime) > l.windowSize {
 		iw = &IOWindow{StartTime: now}
+		makeRoom(l.windows, agentID)
 		l.windows[agentID] = iw
 	}
 

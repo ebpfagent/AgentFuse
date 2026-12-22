@@ -1,0 +1,42 @@
+# 本模块上传时排除的说明和测试文件
+[Rr][Ee][Aa][Dd][Mm][Ee]
+[Rr][Ee][Aa][Dd][Mm][Ee].*
+*_test.go
+testdata/
+test-results/
+/cmd/wallet-claude-live/
+/cmd/wallet-lab/
+/scripts/wallet/lab.py
+/scripts/wallet/record.py
+/scripts/wallet/fingerprint.py
+
+# Go 构建产物和性能分析文件
+/main
+/ebpfagent-go
+/wallet-plugin
+/wallet-plugin-demo
+/wallet-lab
+/wallet-claude-live
+/bin/
+*.test
+*.out
+*.prof
+*.pprof
+*.coverprofile
+__pycache__/
+
+# 本地配置、密钥和运行时数据
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+/config/*.local.yml
+/config/*.local.yaml
+/config/wallet.yml
+/config/wallet.yaml
+*.db
+*.db-*
+*.sock
+*.log
+/tmp/

@@ -1,0 +1,82 @@
+scope: local-dev
+currency: USD
+limit_micros: 10000000
+warn_micros: 7500000
+daily_limit_micros: 3000000
+timezone: Asia/Shanghai
+ledger: ./tmp/wallet-scoped.db
+projects:
+  codebase: 5000000
+  experiments: 4000000
+sessions:
+  implementation:
+    project: codebase
+    limit_micros: 2500000
+    token_env: WALLET_IMPL_TOKEN
+  research:
+    project: experiments
+    limit_micros: 2000000
+    token_env: WALLET_RESEARCH_TOKEN
+    runtime_protection:
+      per_request_cost_limit_micros: 50000
+      max_output_tokens: 2048
+listen: 127.0.0.1:8765
+upstreams:
+  chat: http://127.0.0.1:9000/v1/chat/completions
+  responses: http://127.0.0.1:9000/v1/responses
+  messages: http://127.0.0.1:9000/v1/messages
+max_in_flight: 4
+runtime_protection:
+  enabled: true
+  per_request_cost_limit_micros: 100000
+  max_output_tokens: 8192
+  max_stream_duration: 180s
+  read_idle_timeout: 30s
+  on_limit: session
+  trend_window: 10s
+  max_burn_micros_per_second: 20000
+  repeat_block_bytes: 128
+  repeat_window_blocks: 64
+  repeat_threshold: 8
+models:
+  demo:
+    price_revision: demo-local-v1
+    input_micros_per_million: 1000000
+    output_micros_per_million: 2000000
+    cached_read_micros_per_million: 500000
+    cache_write_micros_per_million: 1250000
+    input_token_bound: 10000
+    max_output_tokens: 512
+detection:
+  window_seconds: 60
+  burn_micros: 200000
+  retry_failures: 3
+  repeat_requests: 5
+  context_growth_percent: 100
+  max_requests_per_window: 35
+# guard mode needs an independent ledger and the following values:
+# target: registered-task-scope
+# control_socket: /absolute/path/to/private/executor.sock
+# control_version: 2
+# control_peer_uid: 0
+# freeze_on_trip: true
+
+reservation:
+  mode: incremental
+  initial_output_tokens: 128
+  step_output_tokens: 128
+  # Synthetic example values. Retaining the ceiling assumes validated provider bounds.
+  cancellation_margin_micros: 1000
+  retain_bound_on_cancel: true
+  max_unknown_attempts: 8
+  max_unknown_micros: 50000
+  block_uncovered: true
+recovery:
+  admin_token_env: WALLET_ADMIN_TOKEN
+  cooldown: 5s
+  probe_timeout: 30s
+  probe_output_tokens: 128
+  probe_cost_micros: 50000
+plugin:
+  enabled: true
+  event_capacity: 128

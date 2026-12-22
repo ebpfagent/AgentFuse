@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"os/signal"
@@ -19,6 +19,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "wallet" {
+		if err := runWallet(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	// 加载配置
 	cfg, err := settings.LoadConfig("config/config.yml")
 	if err != nil {
@@ -60,12 +67,15 @@ func main() {
 		rl_handle.NewNetWorker(&cfg.Detect),
 		rl_handle.NewWaste(&cfg.Detect),
 		rl_handle.NewIOWaste(&cfg.Detect),
-		rl_handle.NewGoalAnchor(mapper, cfg.Allow.MaxDeviations),
-		rl_handle.NewInfoVerifier(mapper),
 		rl_handle.NewPrematureTermDetector(mapper, cfg.Allow.SilenceThresholdSec),
 	}
 
-	ctx := context.Background()
+	if cfg.Pipeline.PromptContext {
+		dealers = append(dealers, rl_handle.NewGoalAnchor(mapper, cfg.Allow.MaxDeviations), rl_handle.NewInfoVerifier(mapper))
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer mapper.Shutdown(context.Background())
 	for _, d := range dealers {
 		if err := d.Init(ctx); err != nil {
 			log.Fatalf("初始化检测器失败: %v", err)
@@ -76,49 +86,35 @@ func main() {
 	printer := alert.NewConsolePrinter()
 
 	// 组装管线
-	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev)
+	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev, cfg.Pipeline.Workers, cfg.Pipeline.PromptContext)
+	defer pipe.Close()
 
-	// 从stdin读取Rust侧输出的JSON数组
-	eventCh := make(chan *model.AggregatedEvent, 100)
-
+	events := make(chan model.AggregatedEvent, cfg.Pipeline.QueueSize)
+	ingressError := make(chan error, 1)
 	go func() {
-		dec := json.NewDecoder(os.Stdin)
-		for {
-			var events []model.AggregatedEvent
-			if err := dec.Decode(&events); err != nil {
-				if err.Error() == "EOF" {
-					log.Println("stdin已关闭（EOF），停止读取事件")
-				} else {
-					log.Printf("JSON解析错误: %v", err)
-				}
-				close(eventCh)
-				return
+		defer close(events)
+		ingressError <- pipeline.ReadBatches(ctx, os.Stdin, cfg.Pipeline.MaxEventBytes, func(event model.AggregatedEvent) error {
+			select {
+			case events <- event:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			for i := range events {
-				eventCh <- &events[i]
-			}
-		}
+		})
 	}()
 
-	// 退出
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
 	log.Println("eBPF Agent 已启动，等待 stdin 事件输入...")
-
 	for {
 		select {
-		case evt, ok := <-eventCh:
+		case evt, ok := <-events:
 			if !ok {
-				log.Println("事件源已关闭，退出")
-				mapper.Shutdown(context.Background())
+				if err := <-ingressError; err != nil && !errors.Is(err, context.Canceled) {
+					log.Printf("事件输入终止: %v", err)
+				}
 				return
 			}
-			pipe.ProcessEvent(context.Background(), evt)
-
-		case sig := <-sigCh:
-			log.Printf("收到信号 %v，优雅退出", sig)
-			mapper.Shutdown(context.Background())
+			pipe.ProcessEvent(ctx, &evt)
+		case <-ctx.Done():
 			return
 		}
 	}
