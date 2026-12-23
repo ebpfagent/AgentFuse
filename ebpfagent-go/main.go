@@ -94,19 +94,36 @@ func (r streamFile) Write(b []byte) (int, error) {
 }
 
 func runStream(ctx context.Context, cfg *settings.Config, input *os.File) error {
+	return analyzeStream(ctx, cfg, input, nil)
+}
+
+func analyzeStream(ctx context.Context, cfg *settings.Config, input *os.File, onAlert func(*model.AggregatedEvent, solution.DetectionResult)) error {
+	bindings, err := model.NewTaskBindings(cfg.TaskBindings)
+	if err != nil {
+		return err
+	}
 	minSev := parseSeverity(cfg.Allow.MinAlertSeverity)
 	mapper := maprepo.NewWithTTL(time.Duration(cfg.Agent.CleanupMinutes) * time.Minute)
 	defer mapper.Shutdown(context.Background())
-	log.Println("当前协议未提供 read/write/ptrace，停用 IO 频率、进程内存读写与 ptrace 规则。openat 只表示打开尝试，路径缺失仅统计证据不足。")
+	opt := cfg.Pipeline
+	v2 := opt.Protocol == "jsonl_v2"
+	if !v2 {
+		log.Println("当前协议未提供 read/write/ptrace，停用 IO 频率、进程内存读写与 ptrace 规则。openat 只表示打开尝试，路径缺失仅统计证据不足。旧版身份仅有 Comm 和 PID，无法区分复用。")
+	} else {
+		log.Println("v2 能力受限 evidence_status=insufficient evidence_reasons=[missing_field] 无路径、目标 IP 或 TLS 正文，停用依赖这些字段的规则。仅统计连接端口、IO 请求和调用类型序列。")
+	}
 	// 注册单事件安全检测器
-	solvers := []solution.Solver{
-		safety_handle.NewDealShell(cfg.Allow.ShellProcesses),
-		safety_handle.NewPreloadDetect(),
-		safety_handle.NewPrivilegeEsc(),
-		safety_handle.NewProcAccess(),
-		safety_handle.NewSudoOver(cfg.Allow.PackageManagers),
-		safety_handle.NewSensitiveFile(),
-		safety_handle.NewWorkspaceViolation(cfg.Allow.Workspace, cfg.Allow.TempDirs, cfg.Allow.AllowedDeleters),
+	var solvers []solution.Solver
+	if !v2 {
+		solvers = []solution.Solver{
+			safety_handle.NewDealShell(cfg.Allow.ShellProcesses),
+			safety_handle.NewPreloadDetect(),
+			safety_handle.NewPrivilegeEsc(),
+			safety_handle.NewProcAccess(),
+			safety_handle.NewSudoOver(cfg.Allow.PackageManagers),
+			safety_handle.NewSensitiveFile(),
+			safety_handle.NewWorkspaceViolation(cfg.Allow.Workspace, cfg.Allow.TempDirs, cfg.Allow.AllowedDeleters),
+		}
 	}
 
 	// 逻辑检测器
@@ -117,7 +134,12 @@ func runStream(ctx context.Context, cfg *settings.Config, input *os.File) error 
 		silence,
 	}
 
-	if cfg.Pipeline.PromptContext {
+	var ioRequests *rl_handle.IOWaste
+	if v2 {
+		ioRequests = rl_handle.NewIOWaste(&cfg.Detect)
+		dealers = append(dealers, ioRequests)
+	}
+	if !v2 && cfg.Pipeline.PromptContext {
 		dealers = append(dealers, rl_handle.NewGoalAnchor(mapper, cfg.Allow.MaxDeviations), rl_handle.NewInfoVerifier(mapper))
 	}
 	for _, d := range dealers {
@@ -125,10 +147,19 @@ func runStream(ctx context.Context, cfg *settings.Config, input *os.File) error 
 			return fmt.Errorf("初始化检测器失败: %w", err)
 		}
 	}
-	opt := cfg.Pipeline
+	var parseErrors uint64
+	lines := pipeline.LineReader{OnError: func(n uint64, err error) {
+		parseErrors++
+		if parseErrors <= 4 || parseErrors&(parseErrors-1) == 0 {
+			log.Printf("输入错误 line=%d reason=%v total=%d", n, err, parseErrors)
+		}
+	}}
 	printer := alert.New(alert.Options{Writer: streamFile{ctx, os.Stdout}, JSON: opt.LogFormat == "json", QueueSize: opt.LogQueue, MaxStates: opt.AlertStates, Cooldown: opt.Cooldown, Recovery: opt.Recovery})
-	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev, opt.Workers, opt.PromptContext, pipeline.Options{Health: opt.Health, ReservedPercent: opt.ReservedPercent, QueueSize: opt.QueueSize, Timeout: opt.Timeout})
+	pipe := pipeline.New(mapper, printer, solvers, dealers, minSev, opt.Workers, opt.PromptContext, pipeline.Options{TaskBindings: bindings, OnAlert: onAlert, TombstoneTTL: opt.TombstoneTTL, MaxTombstones: opt.MaxTombstones, MaxStreams: opt.MaxStreams, IdleTTL: time.Duration(cfg.Agent.CleanupMinutes) * time.Minute, Health: opt.Health, ReservedPercent: opt.ReservedPercent, QueueSize: opt.QueueSize, Timeout: opt.Timeout})
 	report := func() {
+		if v2 {
+			log.Printf("协议 %+v 进程 %+v 采集流 %+v IO窗口 %+v", lines.Stats(), pipe.Lifecycle(), pipe.Streams(), ioRequests.Stats())
+		}
 		log.Printf("管线状态 %+v 日志状态 %+v 调度 %+v", pipe.Stats(), printer.Stats(), pipe.Schedule())
 		log.Printf("检测器健康 %+v 系统窗口 %+v 网络窗口 %+v", pipe.Health(), operations.Stats(), network.Stats())
 	}
@@ -145,21 +176,31 @@ func runStream(ctx context.Context, cfg *settings.Config, input *os.File) error 
 				return
 			case now := <-tick.C:
 				ticks++
+				if v2 {
+					pipe.Maintain()
+				}
 				s := pipe.Stats()
 				if ticks%10 == 0 || s.Backpressure != last.Backpressure || s.Queue > 0 || s.Failed != last.Failed || printer.Stats().Failures != 0 {
 					report()
 				}
 				last = s
-				silence.Check(now, func(k model.Subject, r solution.DetectionResult) {
+				silence.CheckEvent(now, func(e model.AggregatedEvent, r solution.DetectionResult) {
 					if r.Severity >= minSev {
-						printer.PrintResult(monitor, &model.AggregatedEvent{PID: k.PID, Comm: k.Comm}, r)
+						if e.V2 != nil {
+							e.V2.TaskStatus = bindings.Verify(e.V2, now)
+						}
+						printer.PrintResult(monitor, &e, r)
 					}
 				})
 			}
 		}
 	})
 	log.Printf("已启动，分片数=%d 总队列容量=%d", opt.Workers, opt.QueueSize)
-	err := pipeline.ReadBatches(ctx, streamFile{ctx, input}, opt.MaxEventBytes, func(e model.AggregatedEvent) error { return pipe.Submit(ctx, e) })
+	read := pipeline.ReadBatches
+	if v2 {
+		read = lines.Read
+	}
+	err = read(ctx, streamFile{ctx, input}, opt.MaxEventBytes, func(e model.AggregatedEvent) error { return pipe.Submit(ctx, e) })
 	pipe.Close()
 	stopMonitor()
 	wg.Wait()

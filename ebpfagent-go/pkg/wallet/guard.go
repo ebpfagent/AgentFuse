@@ -45,6 +45,15 @@ type controlAck struct {
 // RunTelemetry consumes already priced usage from a trusted ingress. Legacy system-call events
 // use the original observer and never authorize a control action.
 func RunTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, input io.Reader) error {
+	return runTelemetry(ctx, mode, cfg, ledger, input, nil)
+}
+
+func runTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, input io.Reader, behavior *BehaviorGuard) error {
+	var trips <-chan BehaviorEvidence
+	if behavior != nil {
+		trips = behavior.trips
+	}
+	var pending *BehaviorEvidence
 	type frame struct {
 		event usageEvent
 		err   error
@@ -52,7 +61,7 @@ func RunTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	frames := make(chan frame)
-	go func() {
+	go func(frames chan<- frame) {
 		defer close(frames)
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, maxControlFrame), maxControlFrame)
@@ -71,7 +80,7 @@ func RunTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, 
 			case <-ctx.Done():
 			}
 		}
-	}()
+	}(frames)
 
 	var previousState string
 	var lastCheck time.Time
@@ -82,9 +91,18 @@ func RunTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, 
 			return err
 		}
 		state := s.State
-		if mode == "guard" && (s.tripReason() != "" || s.Control != nil && s.Control.State != "resolved") {
-			if lastCheck.IsZero() || time.Since(lastCheck) >= 5*time.Second {
-				lastResult = ensureGuard(ctx, cfg, ledger, s)
+		if pending != nil && s.Control != nil && s.Control.State != "resolved" {
+			pending = nil
+		}
+		if mode == "guard" && (pending != nil || s.tripReason() != "" || s.Control != nil && s.Control.State != "resolved") {
+			// Do not let a recently applied network-only behavior block
+			// delay a separately configured budget freeze.
+			promote := s.Control.behaviorOnly() && s.tripReason() != ""
+			if promote || lastCheck.IsZero() || time.Since(lastCheck) >= 5*time.Second {
+				lastResult = ensureGuardFor(ctx, cfg, ledger, s, behavior, pending)
+				if lastResult != nil {
+					log.Printf("wallet guard 未确认: %v", lastResult)
+				}
 				lastCheck = time.Now()
 			}
 			state = "block_unconfirmed"
@@ -111,9 +129,25 @@ func RunTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, 
 			if err := recheck(); err != nil {
 				return err
 			}
+		case trip, ok := <-trips:
+			if !ok {
+				trips = nil
+				if frames == nil {
+					return lastResult
+				}
+				continue
+			}
+			pending = &trip
+			if err := recheck(); err != nil {
+				return err
+			}
 		case f, ok := <-frames:
 			if !ok {
-				return lastResult
+				frames = nil
+				if trips == nil {
+					return lastResult
+				}
+				continue
 			}
 			if f.err != nil {
 				return fmt.Errorf("invalid wallet usage frame: %w", f.err)

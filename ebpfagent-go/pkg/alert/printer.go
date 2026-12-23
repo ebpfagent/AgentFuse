@@ -4,6 +4,7 @@ package alert
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,8 @@ type Options struct {
 }
 
 type ConsolePrinter struct {
+	// Owned by run. Reverse links keep exit proportional to this process's alerts.
+	bySubject                              map[model.Subject]map[key]struct{}
 	opts                                   Options
 	input                                  chan record
 	done                                   chan struct{}
@@ -33,6 +36,8 @@ type ConsolePrinter struct {
 }
 
 type key struct {
+	task        string
+	binding     model.TaskStatus
 	subject     model.Subject
 	rule        string
 	target      uint64
@@ -42,6 +47,9 @@ type key struct {
 }
 
 type record struct {
+	exit    bool
+	meta    *model.Metadata
+	comm    string
 	key     key
 	result  solution.DetectionResult
 	syscall string
@@ -105,17 +113,32 @@ func (p *ConsolePrinter) PrintResult(ctx context.Context, e *model.AggregatedEve
 	for _, reason := range r.Reasons {
 		reasons += string(reason) + "|"
 	}
-	v := record{key{e.Subject(), r.RuleID, r.Target, r.Status, r.Measurement, reasons}, r, e.SyscallName(), e.Count}
+	v := record{key: key{subject: e.Subject(), rule: r.RuleID, target: r.Target, status: r.Status, measurement: r.Measurement, reasons: reasons}, result: r, syscall: e.SyscallName(), count: e.Count, meta: e.V2}
+	if e.V2 != nil {
+		v.comm = e.Comm
+		v.key.task, v.key.binding = e.V2.TaskID, e.V2.TaskStatus
+	}
+	_ = p.enqueue(ctx, v)
+}
+
+// Enqueued after all preceding records for this subject. No callback waits
+// for stdout while holding an index lock.
+func (p *ConsolePrinter) OnProcessExit(ctx context.Context, k model.Subject) error {
+	return p.enqueue(ctx, record{key: key{subject: k}, exit: true})
+}
+func (p *ConsolePrinter) enqueue(ctx context.Context, v record) error {
 	p.gate.RLock()
 	defer p.gate.RUnlock()
 	if p.closed {
 		p.aborted.Add(1)
-		return
+		return errors.New("alert writer closed")
 	}
 	select {
 	case p.input <- v:
+		return nil
 	case <-ctx.Done():
 		p.aborted.Add(1)
+		return ctx.Err()
 	}
 }
 
@@ -132,6 +155,8 @@ func (p *ConsolePrinter) Close() {
 func (p *ConsolePrinter) run() {
 	defer close(p.done)
 	active := make(map[key]*state)
+	p.bySubject = make(map[model.Subject]map[key]struct{})
+	defer func() { p.bySubject = nil }()
 	tick := time.NewTicker(min(p.opts.Recovery, p.opts.Cooldown, time.Second))
 	defer tick.Stop()
 	for {
@@ -143,7 +168,17 @@ func (p *ConsolePrinter) run() {
 				}
 				return
 			}
-			p.accept(active, v)
+			switch {
+			case v.exit:
+				for k := range p.bySubject[v.key.subject] {
+					p.flush(active[k])
+					p.remove(active, k)
+				}
+			case v.meta != nil && v.meta.Kind == model.FuseTriggered:
+				p.write(v, "audit", 0)
+			default:
+				p.accept(active, v)
+			}
 		case now := <-tick.C:
 			if len(p.input) == 0 {
 				p.expire(active, now)
@@ -159,11 +194,20 @@ func (p *ConsolePrinter) flush(s *state) {
 	}
 }
 
+func (p *ConsolePrinter) remove(active map[key]*state, k key) {
+	delete(active, k)
+	keys := p.bySubject[k.subject]
+	delete(keys, k)
+	if len(keys) == 0 {
+		delete(p.bySubject, k.subject)
+	}
+}
+
 func (p *ConsolePrinter) expire(active map[key]*state, now time.Time) {
 	for k, s := range active {
 		if now.Sub(s.last.result.DetectedAt) >= p.opts.Recovery {
 			p.write(s.last, "quiet", s.repeats)
-			delete(active, k)
+			p.remove(active, k)
 		} else if s.repeats > 0 && now.Sub(s.sent) >= p.opts.Cooldown {
 			p.flush(s)
 			s.sent = now
@@ -176,18 +220,22 @@ func (p *ConsolePrinter) accept(active map[key]*state, v record) {
 	s := active[k]
 	if s != nil && at.Sub(s.last.result.DetectedAt) >= p.opts.Recovery {
 		p.write(s.last, "quiet", s.repeats)
-		delete(active, k)
+		p.remove(active, k)
 		s = nil
 	}
 	if s == nil {
 		if len(active) >= p.opts.MaxStates {
 			for old, prev := range active {
 				p.flush(prev)
-				delete(active, old)
+				p.remove(active, old)
 				p.evicted.Add(1)
 				break
 			}
 		}
+		if p.bySubject[k.subject] == nil {
+			p.bySubject[k.subject] = make(map[key]struct{})
+		}
+		p.bySubject[k.subject][k] = struct{}{}
 		active[k] = &state{last: v, sent: at, highest: v.result.Severity}
 		p.write(v, "first", 0)
 		return
@@ -209,6 +257,23 @@ func (p *ConsolePrinter) accept(active map[key]*state, v record) {
 }
 
 type line struct {
+	TaskDigest   string                    `json:"task_digest,omitempty"`
+	Binding      model.TaskStatus          `json:"task_binding,omitempty"`
+	CgroupID     *uint64                   `json:"cgroup_id,omitempty"`
+	Schema       uint32                    `json:"schema_version,omitempty"`
+	Identity     string                    `json:"identity_quality"`
+	Kind         string                    `json:"kind,omitempty"`
+	TGID         uint32                    `json:"tgid,omitempty"`
+	TID          uint32                    `json:"tid,omitempty"`
+	Comm         string                    `json:"comm,omitempty"`
+	Start        *uint64                   `json:"process_start_boottime_ns,omitempty"`
+	Kernel       *uint64                   `json:"event_monotonic_ns,omitempty"`
+	Sequence     *uint64                   `json:"sequence,omitempty"`
+	Stream       string                    `json:"stream_digest,omitempty"`
+	Boot         string                    `json:"boot_digest,omitempty"`
+	EventType    string                    `json:"event_type,omitempty"`
+	Requested    *uint64                   `json:"requested_bytes,omitempty"`
+	Port         *uint16                   `json:"dst_port,omitempty"`
 	Level        solution.EvidenceLevel    `json:"evidence_level"`
 	Completeness solution.EvidenceStatus   `json:"evidence_status"`
 	Reasons      []solution.EvidenceReason `json:"evidence_reasons,omitempty"`
@@ -236,7 +301,7 @@ type line struct {
 	Message    string              `json:"message"`
 }
 
-var statusText = map[string]string{"first": "首次", "upgrade": "升级", "summary": "汇总", "quiet": "静默期内未再命中"}
+var statusText = map[string]string{"audit": "审计", "first": "首次", "upgrade": "升级", "summary": "汇总", "quiet": "静默期内未再命中"}
 
 func (p *ConsolePrinter) write(v record, status string, repeats uint64) {
 	r := v.result
@@ -244,9 +309,37 @@ func (p *ConsolePrinter) write(v record, status string, repeats uint64) {
 		Level: r.Level, Completeness: r.Status, Reasons: r.Reasons, Measurement: r.Measurement,
 		Scope: "仅描述系统观测，无法确认 Agent 逻辑异常或 Token 消耗",
 		Time:  r.DetectedAt, Status: status, Rule: r.RuleID, Category: r.Category.String(), Severity: r.Severity.String(),
-		PID: v.key.subject.PID, Subject: fmt.Sprintf("%016x", v.key.subject.Hash()),
+		PID: v.key.subject.DisplayPID(), Subject: fmt.Sprintf("%016x", v.key.subject.Hash()),
 		Syscall: v.syscall, Count: v.count, Observed: r.Observed, Threshold: r.Threshold, Window: r.Window,
 		Repeats: repeats, Incomplete: r.Incomplete, Evidence: r.Evidence, Message: r.Message,
+	}
+	l.Identity = "legacy_comm_pid_unverified"
+	if m := v.meta; m != nil {
+		l.Schema = 2
+		l.Binding, l.CgroupID = m.TaskStatus, m.CgroupID
+		if m.TaskID != "" {
+			l.TaskDigest = fmt.Sprintf("%016x", model.OpaqueID(m.TaskID))
+		}
+		l.Identity = "process_instance"
+		l.TGID = m.Key.TGID
+		l.TID = m.TID
+		l.Comm = v.comm
+		l.Kind = m.Kind
+		l.Kernel = m.EventMonotonicNs
+		l.EventType = m.EventType
+		l.Requested = m.RequestedBytes
+		l.Port = m.DstPort
+		if m.StreamID != "" {
+			l.Sequence = &m.Sequence
+			l.Stream = fmt.Sprintf("%016x", model.OpaqueID(m.StreamID))
+		}
+		if m.Key.Valid() {
+			l.Start = &m.Key.ProcessStartBoottimeNs
+			l.Boot = fmt.Sprintf("%016x", model.OpaqueID(m.Key.BootID))
+		} else {
+			l.Subject = ""
+			l.Identity = "stream_only"
+		}
 	}
 	if r.Measurement == solution.Interval {
 		l.UpperBound = &r.UpperBound
@@ -272,7 +365,20 @@ func (p *ConsolePrinter) write(v record, status string, repeats uint64) {
 		if l.UpperBound != nil {
 			upper = fmt.Sprintf(" 上界=%d", *l.UpperBound)
 		}
-		raw = fmt.Appendf(nil, "%s [%s][%s/%s] 规则=%s 主体=%s PID=%d 目标摘要=%s 操作=%s 批内次数=%d 观测=%d 阈值=%d 窗口=%s 重复=%d 证据=%s/%s 计量=%s%s 原因=%v 详情=%v %q %s\n", l.Time.Format(time.RFC3339Nano), statusText[status], l.Category, l.Severity, l.Rule, l.Subject, l.PID, l.Target, l.Syscall, l.Count, l.Observed, l.Threshold, l.Window, l.Repeats, l.Level, l.Completeness, l.Measurement, upper, l.Reasons, l.Evidence, l.Message, l.Scope)
+		details := l.Identity
+		if l.Schema == 2 {
+			details = fmt.Sprintf("v2 %s kind=%s TGID=%d TID=%d comm=%q 流摘要=%s", l.Identity, l.Kind, l.TGID, l.TID, l.Comm, l.Stream)
+			if l.Binding != "" {
+				details += fmt.Sprintf(" 任务摘要=%s 归属=%s", l.TaskDigest, l.Binding)
+			}
+			if l.Sequence != nil {
+				details += fmt.Sprintf(" 序号=%d", *l.Sequence)
+			}
+			if l.Requested != nil {
+				details += fmt.Sprintf(" 请求字节数=%d", *l.Requested)
+			}
+		}
+		raw = fmt.Appendf(nil, "%s [%s][%s/%s] 规则=%s 主体=%s PID=%d 目标摘要=%s 操作=%s 批内次数=%d 观测=%d 阈值=%d 窗口=%s 重复=%d 证据=%s/%s 计量=%s%s 原因=%v 详情=%v %q %s %s\n", l.Time.Format(time.RFC3339Nano), statusText[status], l.Category, l.Severity, l.Rule, l.Subject, l.PID, l.Target, l.Syscall, l.Count, l.Observed, l.Threshold, l.Window, l.Repeats, l.Level, l.Completeness, l.Measurement, upper, l.Reasons, l.Evidence, l.Message, l.Scope, details)
 	}
 	if n, err := p.opts.Writer.Write(raw); err != nil || n != len(raw) {
 		p.failures.Add(1)

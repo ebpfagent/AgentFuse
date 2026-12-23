@@ -4,7 +4,7 @@ package rl_handle
 import (
 	"context"
 	"errors"
-	"fmt"
+
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +23,8 @@ type GoalAnchor struct {
 	mu     sync.Mutex
 	mapper solution.AgentMapper
 	// 存储每个agent的预期行为关键词
-	expectedPatterns map[string][]string
-	deviationCount   map[string]int
+	expectedPatterns map[model.Subject][]string
+	deviationCount   map[model.Subject]int
 	maxDeviations    int
 }
 
@@ -34,8 +34,8 @@ func NewGoalAnchor(mapper solution.AgentMapper, maxDev int) *GoalAnchor {
 	}
 	return &GoalAnchor{
 		mapper:           mapper,
-		expectedPatterns: make(map[string][]string),
-		deviationCount:   make(map[string]int),
+		expectedPatterns: make(map[model.Subject][]string),
+		deviationCount:   make(map[model.Subject]int),
 		maxDeviations:    maxDev,
 	}
 }
@@ -43,6 +43,9 @@ func NewGoalAnchor(mapper solution.AgentMapper, maxDev int) *GoalAnchor {
 func (g *GoalAnchor) Init(_ context.Context) error { return nil }
 
 func (g *GoalAnchor) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	if e.V2 != nil {
+		return nil
+	}
 	if !e.Subject().Valid() {
 		return nil
 	}
@@ -50,7 +53,7 @@ func (g *GoalAnchor) DealEvent(ctx context.Context, e *model.AggregatedEvent) er
 		if e.SSLDirection != model.SSLDirResponse || len(strings.TrimSpace(e.SSLData)) > 0 {
 			return nil
 		}
-		repo, err := g.mapper.Get(ctx, e.Comm, e.PID)
+		repo, err := g.mapper.Get(ctx, e.Subject())
 		if err != nil {
 			return err
 		}
@@ -64,7 +67,7 @@ func (g *GoalAnchor) DealEvent(ctx context.Context, e *model.AggregatedEvent) er
 	if e.SyscallName() == "unknown" || (e.Path == "" && e.DstIP == "") {
 		return nil
 	}
-	key := fmt.Sprintf("%s:%d", e.Comm, e.PID)
+	key := e.Subject()
 	g.mu.Lock()
 	patterns := g.expectedPatterns[key]
 	g.mu.Unlock()
@@ -97,8 +100,8 @@ func (g *GoalAnchor) DealEvent(ctx context.Context, e *model.AggregatedEvent) er
 }
 
 // 注册agent的预期行为模式
-func (g *GoalAnchor) RegisterExpected(agentKey string, patterns []string) error {
-	if len(agentKey) > 160 || len(patterns) > 64 {
+func (g *GoalAnchor) RegisterExpected(agentKey model.Subject, patterns []string) error {
+	if !agentKey.Valid() || len(agentKey.Comm) > 128 || len(patterns) > 64 {
 		return errors.New("goal pattern limit exceeded")
 	}
 	for _, p := range patterns {
@@ -151,5 +154,5 @@ func (*GoalAnchor) DetectorID() string { return "goal" }
 func (g *GoalAnchor) Interrupt(e *model.AggregatedEvent, _ solution.EvidenceReason, _ time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.deviationCount, fmt.Sprintf("%s:%d", e.Comm, e.PID))
+	delete(g.deviationCount, e.Subject())
 }

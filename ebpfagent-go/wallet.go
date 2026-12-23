@@ -18,7 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/wallet"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
 func runWallet(args []string) error {
@@ -33,9 +36,13 @@ func runWallet(args []string) error {
 	var model, session string
 	var apply bool
 	var pauseRevision uint64
-	var limit int
+	var limit, eventsFD int
+	var analysisConfig string
 	var correction wallet.Correction
 	switch mode {
+	case "guard":
+		flags.IntVar(&eventsFD, "events-fd", -1, "inherited trusted Rust JSONL v2 file descriptor (>=3)")
+		flags.StringVar(&analysisConfig, "analysis-config", "config/config.yml", "trusted process detection and task bindings YAML")
 	case "verify-go":
 		checkMode = "gateway"
 		flags.StringVar(&session, "session", "", "wallet session bound to the trusted Go check")
@@ -133,6 +140,20 @@ func runWallet(args []string) error {
 		}
 		return writeWalletStatus(ledger)
 	}
+	var events *os.File
+	if mode == "guard" && (eventsFD != -1 || len(cfg.BehaviorBlockRules) > 0) {
+		if eventsFD < 3 {
+			return errors.New("behavior guard requires -events-fd >= 3, separate from priced usage on stdin")
+		}
+		events = os.NewFile(uintptr(eventsFD), "rust-events")
+		if events == nil {
+			return errors.New("invalid events fd")
+		}
+		defer events.Close()
+		if _, err := events.Stat(); err != nil {
+			return err
+		}
+	}
 	ledger, err := wallet.OpenLedger(cfg, mode)
 	if err != nil {
 		return err
@@ -174,6 +195,13 @@ func runWallet(args []string) error {
 		}
 		return writeWalletStatus(ledger)
 	case "observe", "guard":
+		if events != nil {
+			analysis, err := settings.LoadConfig(analysisConfig)
+			if err != nil {
+				return err
+			}
+			return runBehaviorGuard(ctx, cfg, ledger, analysis, events, os.Stdin)
+		}
 		return wallet.RunTelemetry(ctx, mode, cfg, ledger, os.Stdin)
 	case "gateway":
 		return serveWallet(ctx, cfg, ledger)
@@ -221,6 +249,9 @@ func walletDoctor(ctx context.Context, cfg wallet.Config, mode string) error {
 		if cfg.ControlVersion == 2 {
 			caps, err := wallet.ProbeControl(ctx, cfg)
 			if err != nil {
+				return err
+			}
+			if err := wallet.CheckGuardCapabilities(caps, cfg.Freeze); err != nil {
 				return err
 			}
 			report.Control, report.Capabilities = "reachable", caps
@@ -328,4 +359,41 @@ func managementCall(ctx context.Context, addr, token, path, method string, paylo
 		return nil, errors.New("invalid management response")
 	}
 	return raw, nil
+}
+
+// The wallet loop owns all ledger and control transitions. No worker waits
+// on Rust IPC. EOF on either input allows the other input to drain.
+func runBehaviorGuard(ctx context.Context, cfg wallet.Config, ledger *wallet.Ledger, analysis *settings.Config, events, usage *os.File) error {
+	if analysis.Pipeline.Protocol != "jsonl_v2" {
+		return errors.New("behavior guard requires jsonl_v2")
+	}
+	minSev := parseSeverity(analysis.Allow.MinAlertSeverity)
+	for _, rule := range cfg.BehaviorBlockRules {
+		if minSev > solution.SevLow || rule == "system.syscall_period" && minSev > solution.SevInfo ||
+			rule == "io.requests" && analysis.Detect.MaxTotalIO == 0 || rule == "network.port_attempts" && analysis.Detect.MaxAPICalls == 0 {
+			return fmt.Errorf("behavior rule %s disabled by threshold or min_alert_severity", rule)
+		}
+	}
+	bindings, err := model.NewTaskBindings(analysis.TaskBindings)
+	if err != nil {
+		return err
+	}
+	guard, err := wallet.NewBehaviorGuard(cfg, bindings)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		err := analyzeStream(ctx, analysis, events, guard.OnAlert)
+		guard.CloseInput()
+		if err != nil {
+			cancel()
+		}
+		done <- err
+	}()
+	err = guard.Run(ctx, ledger, streamFile{ctx, usage})
+	cancel()
+	return errors.Join(err, <-done)
 }

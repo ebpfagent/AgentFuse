@@ -10,6 +10,8 @@ import (
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
 
+var _ solution.AgentMapper = (*Maprepo)(nil)
+
 const (
 	numShards   = 16
 	maxPerShard = 256
@@ -34,6 +36,7 @@ type Maprepo struct {
 }
 
 func New() *Maprepo { return NewWithTTL(15 * time.Minute) }
+
 func NewWithTTL(ttl time.Duration) *Maprepo {
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
@@ -58,8 +61,8 @@ func NewWithTTL(ttl time.Duration) *Maprepo {
 	return m
 }
 
-func buildKey(comm string, pid uint32) model.Subject { return model.Subject{Comm: comm, PID: pid} }
-func (m *Maprepo) getShard(k model.Subject) *shard   { return &m.shards[k.Hash()%numShards] }
+func (m *Maprepo) getShard(k model.Subject) *shard { return &m.shards[k.Hash()%numShards] }
+
 func (s *shard) remove(k model.Subject) {
 	if e := s.data[k]; e != nil {
 		s.recent.Remove(e.position)
@@ -67,8 +70,10 @@ func (s *shard) remove(k model.Subject) {
 	}
 }
 
-func (m *Maprepo) Isolation(_ context.Context, comm string, pid uint32, prompt string, state int) error {
-	k := buildKey(comm, pid)
+func (m *Maprepo) Isolation(_ context.Context, k model.Subject, prompt string, state int) error {
+	if !k.Valid() {
+		return model.ErrIdentity
+	}
 	s := m.getShard(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -102,8 +107,10 @@ func (m *Maprepo) Isolation(_ context.Context, comm string, pid uint32, prompt s
 	return nil
 }
 
-func (m *Maprepo) Get(_ context.Context, comm string, pid uint32) (*solution.AgentRepository, error) {
-	k := buildKey(comm, pid)
+func (m *Maprepo) Get(_ context.Context, k model.Subject) (*solution.AgentRepository, error) {
+	if !k.Valid() {
+		return nil, model.ErrIdentity
+	}
 	s := m.getShard(k)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -115,8 +122,10 @@ func (m *Maprepo) Get(_ context.Context, comm string, pid uint32) (*solution.Age
 	return &copy, nil
 }
 
-func (m *Maprepo) Delete(_ context.Context, comm string, pid uint32) error {
-	k := buildKey(comm, pid)
+func (m *Maprepo) Delete(_ context.Context, k model.Subject) error {
+	if !k.Valid() {
+		return model.ErrIdentity
+	}
 	s := m.getShard(k)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -125,6 +134,7 @@ func (m *Maprepo) Delete(_ context.Context, comm string, pid uint32) error {
 }
 
 func (m *Maprepo) Shutdown(context.Context) error { m.cancel(); m.wg.Wait(); return nil }
+
 func (m *Maprepo) cleanExpired() {
 	now := time.Now()
 	for i := range m.shards {

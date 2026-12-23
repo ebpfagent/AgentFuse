@@ -12,9 +12,14 @@ import (
 
 var ErrPrematureTerm = errors.New("未观察到新的进程事件，任务状态未知")
 
+type observation struct {
+	at   time.Time
+	meta *model.Metadata
+}
 type activity struct {
 	sync.Mutex
-	seen map[model.Subject]time.Time
+	emit sync.Mutex
+	seen map[model.Subject]observation
 }
 
 type PrematureTermDetector struct {
@@ -28,7 +33,7 @@ func NewPrematureTermDetector(_ solution.AgentMapper, seconds int) *PrematureTer
 	}
 	p := &PrematureTermDetector{silenceThresh: time.Duration(seconds) * time.Second}
 	for i := range p.shards {
-		p.shards[i].seen = make(map[model.Subject]time.Time)
+		p.shards[i].seen = make(map[model.Subject]observation)
 	}
 	return p
 }
@@ -46,25 +51,36 @@ func (p *PrematureTermDetector) DealEvent(ctx context.Context, e *model.Aggregat
 	if _, ok := s.seen[k]; !ok && len(s.seen) >= detectorStateLimit/windowShards {
 		return insufficient("silence.capacity", ErrWindowCapacity)
 	}
-	s.seen[k] = solution.Arrival(ctx)
+	s.seen[k] = observation{solution.Arrival(ctx), e.V2}
 	return nil
 }
 
 func (p *PrematureTermDetector) Check(now time.Time, emit func(model.Subject, solution.DetectionResult)) {
+	p.CheckEvent(now, func(e model.AggregatedEvent, r solution.DetectionResult) { emit(e.Subject(), r) })
+}
+
+// Use the last observed task context for diagnostics only. Silence never trips guard.
+func (p *PrematureTermDetector) CheckEvent(now time.Time, emit func(model.AggregatedEvent, solution.DetectionResult)) {
 	for i := range p.shards {
 		s := &p.shards[i]
-		var idle []model.Subject
+		s.emit.Lock()
+		var idle []model.AggregatedEvent
 		s.Lock()
-		for k, at := range s.seen {
-			if now.Sub(at) >= p.silenceThresh {
-				idle = append(idle, k)
+		for k, last := range s.seen {
+			if now.Sub(last.at) >= p.silenceThresh {
+				e := model.AggregatedEvent{PID: k.PID, Comm: k.Comm}
+				if m := last.meta; m != nil {
+					e.V2 = &model.Metadata{Key: k.ProcessKey, TaskID: m.TaskID, TaskStatus: m.TaskStatus, CgroupID: m.CgroupID, EventMonotonicNs: m.EventMonotonicNs}
+				}
+				idle = append(idle, e)
 				delete(s.seen, k)
 			}
 		}
 		s.Unlock()
-		for _, k := range idle {
-			emit(k, solution.DetectionResult{RuleID: "process.silence", Cause: ErrPrematureTerm, Category: solution.AlertLogic, Severity: solution.SevLow, Message: ErrPrematureTerm.Error(), Window: p.silenceThresh, DetectedAt: now})
+		for _, e := range idle {
+			emit(e, solution.DetectionResult{RuleID: "process.silence", Cause: ErrPrematureTerm, Category: solution.AlertLogic, Severity: solution.SevLow, Message: ErrPrematureTerm.Error(), Window: p.silenceThresh, DetectedAt: now})
 		}
+		s.emit.Unlock()
 	}
 }
 

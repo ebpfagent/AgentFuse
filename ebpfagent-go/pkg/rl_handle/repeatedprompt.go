@@ -39,6 +39,18 @@ func NewRepeatedOperation(cfg *settings.DetectConfig) *RepeatedOperation {
 
 func (w *RepeatedOperation) Init(context.Context) error { return nil }
 func (w *RepeatedOperation) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	if e.V2 != nil {
+		name := e.SyscallName()
+		if name == "unknown" {
+			w.windows.gap(e)
+			return nil
+		}
+		if e.V2.Kind != model.ProcessEventKind || name == model.ThreadExit {
+			return nil
+		}
+		// Only the type sequence is observable. No path/FD equivalence.
+		return w.windows.observe(e, solution.Arrival(ctx), fingerprint(name, ""), limits{cycles: w.limits.cycles})
+	}
 	switch e.SyscallName() {
 	case "openat", "unlinkat", "execve":
 		if e.Path == "" || e.Count == 0 || !e.Subject().Valid() {
@@ -55,6 +67,10 @@ func (w *RepeatedOperation) DealEvent(ctx context.Context, e *model.AggregatedEv
 func (*RepeatedOperation) DetectorID() string { return "system" }
 
 func (w *RepeatedOperation) Interrupt(e *model.AggregatedEvent, reason solution.EvidenceReason, at time.Time) {
+	if e.V2 != nil {
+		w.windows.Interrupt(e, reason, at)
+		return
+	}
 	switch e.SyscallName() {
 	case "openat", "unlinkat", "execve":
 		w.windows.Interrupt(e, reason, at)

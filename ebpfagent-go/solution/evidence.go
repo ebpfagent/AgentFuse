@@ -21,6 +21,8 @@ const (
 type EvidenceReason string
 
 const (
+	SequenceGap      EvidenceReason = "stream_sequence_gap"
+	StreamChanged    EvidenceReason = "stream_changed"
 	HistoryCapacity  EvidenceReason = "history_capacity_exceeded"
 	SubjectCapacity  EvidenceReason = "subject_capacity_exceeded"
 	TargetCapacity   EvidenceReason = "target_capacity_exceeded"

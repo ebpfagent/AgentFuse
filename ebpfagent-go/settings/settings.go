@@ -5,18 +5,24 @@ import (
 	"os"
 	"time"
 
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	Redis    RedisConfig    `yaml:"redis"`
-	Agent    AgentConfig    `yaml:"agent"`
-	Detect   DetectConfig   `yaml:"detect"`
-	Allow    AllowConfig    `yaml:"allow"`
-	Pipeline PipelineConfig `yaml:"pipeline"`
+	TaskBindings []model.TaskBinding `yaml:"task_bindings"`
+	Redis        RedisConfig         `yaml:"redis"`
+	Agent        AgentConfig         `yaml:"agent"`
+	Detect       DetectConfig        `yaml:"detect"`
+	Allow        AllowConfig         `yaml:"allow"`
+	Pipeline     PipelineConfig      `yaml:"pipeline"`
 }
 
 type PipelineConfig struct {
+	Protocol        string        `yaml:"protocol"`
+	TombstoneTTL    time.Duration `yaml:"tombstone_ttl"`
+	MaxTombstones   int           `yaml:"max_tombstones"`
+	MaxStreams      int           `yaml:"max_streams"`
 	Health          HealthConfig  `yaml:"health"`
 	ReservedPercent int           `yaml:"reserved_percent"`
 	Timeout         time.Duration `yaml:"detector_timeout"`
@@ -103,7 +109,7 @@ func LoadConfig(path string) (*Config, error) {
 	cfg := Config{
 		Agent:    AgentConfig{CleanupMinutes: 15},
 		Detect:   DetectConfig{CycleRepeats: 3, MaxAPICalls: 100, MaxSamePrompt: 5, MaxTotalLoops: 100, MaxIOCounts: 50, MaxTotalIO: 100, ResourceWindow: "10s", LogicWindow: "10s"},
-		Pipeline: PipelineConfig{Health: HealthConfig{Enabled: true, Timeout: 100 * time.Millisecond, Failures: 5, Cooldown: 10 * time.Second, Probes: 1}, ReservedPercent: 25, Timeout: 5 * time.Second, LogFormat: "text", LogQueue: 128, AlertStates: 4096, Cooldown: 10 * time.Second, Recovery: 30 * time.Second},
+		Pipeline: PipelineConfig{Protocol: "legacy", TombstoneTTL: 30 * time.Second, MaxTombstones: 4096, MaxStreams: 4096, Health: HealthConfig{Enabled: true, Timeout: 100 * time.Millisecond, Failures: 5, Cooldown: 10 * time.Second, Probes: 1}, ReservedPercent: 25, Timeout: 5 * time.Second, LogFormat: "text", LogQueue: 128, AlertStates: 4096, Cooldown: 10 * time.Second, Recovery: 30 * time.Second},
 	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
@@ -131,6 +137,9 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Pipeline.MaxEventBytes = 256 << 10
 	}
 	p := cfg.Pipeline
+	if (p.Protocol != "jsonl_v2" && p.Protocol != "legacy") || p.TombstoneTTL < time.Millisecond || p.TombstoneTTL > 24*time.Hour || p.MaxTombstones < 1 || p.MaxTombstones > 65536 || p.MaxStreams < 1 || p.MaxStreams > 65536 {
+		return nil, fmt.Errorf("invalid pipeline protocol or lifecycle limits")
+	}
 	if err := p.Health.validate(); err != nil {
 		return nil, err
 	}
@@ -168,6 +177,9 @@ func LoadConfig(path string) (*Config, error) {
 	if p.ReservedPercent < 0 || p.ReservedPercent > 100 || p.Workers < 1 || p.Workers > 32 || p.QueueSize < 1 || p.QueueSize > 256 ||
 		p.MaxEventBytes < 1024 || p.MaxEventBytes > 1<<20 || p.QueueSize*p.MaxEventBytes > 32<<20 {
 		return nil, fmt.Errorf("invalid pipeline workers, queue size or frame size")
+	}
+	if _, err := model.NewTaskBindings(cfg.TaskBindings); err != nil {
+		return nil, err
 	}
 	return &cfg, nil
 }

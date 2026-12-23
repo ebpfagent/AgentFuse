@@ -17,27 +17,54 @@ type InfoVerifier struct {
 	mu             sync.Mutex
 	mapper         solution.AgentMapper
 	resourceAccess map[uint64]model.Subject
+	paths          map[model.Subject]map[uint64]struct{}
 }
 
 func NewInfoVerifier(m solution.AgentMapper) *InfoVerifier {
-	return &InfoVerifier{mapper: m, resourceAccess: make(map[uint64]model.Subject)}
+	return &InfoVerifier{mapper: m, paths: make(map[model.Subject]map[uint64]struct{}), resourceAccess: make(map[uint64]model.Subject)}
 }
 
 func (v *InfoVerifier) Init(context.Context) error { return nil }
 func (v *InfoVerifier) DealEvent(ctx context.Context, e *model.AggregatedEvent) error {
+	if e.V2 != nil {
+		return nil
+	}
 	if e.Path == "" || !e.Subject().Valid() || e.SyscallName() != "openat" {
 		return nil
 	}
 	key := fingerprint("openat", e.Path)
 	v.mu.Lock()
 	other, ok := v.resourceAccess[key]
-	makeRoom(v.resourceAccess, key)
-	v.resourceAccess[key] = e.Subject()
-	v.mu.Unlock()
-	if !ok || other == e.Subject() {
+	if ok && other == e.Subject() {
+		v.mu.Unlock()
 		return nil
 	}
-	repo, err := v.mapper.Get(ctx, other.Comm, other.PID)
+	unlink := func(path uint64) {
+		k := v.resourceAccess[path]
+		delete(v.paths[k], path)
+		if len(v.paths[k]) == 0 {
+			delete(v.paths, k)
+		}
+		delete(v.resourceAccess, path)
+	}
+	if ok {
+		unlink(key)
+	} else if len(v.resourceAccess) >= detectorStateLimit {
+		for old := range v.resourceAccess {
+			unlink(old)
+			break
+		}
+	}
+	if v.paths[e.Subject()] == nil {
+		v.paths[e.Subject()] = make(map[uint64]struct{})
+	}
+	v.paths[e.Subject()][key] = struct{}{}
+	v.resourceAccess[key] = e.Subject()
+	v.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	repo, err := v.mapper.Get(ctx, other)
 	if err != nil {
 		return err
 	}

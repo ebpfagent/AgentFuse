@@ -7,7 +7,7 @@ agent:
   cleanup_minutes: 15
 detect:
   cycle_repeats: 3  # 2..8，仅严格递增的单次操作
-  # 按目标 IP 和端口分别统计 connect 尝试次数
+  # v2 按目的端口统计 connect 尝试，legacy 按 IP 和端口
   max_connections: 100
   max_io_counts: 50
   max_total_io: 100
@@ -52,6 +52,10 @@ allow:
   silence_threshold_sec: 30
   max_deviations: 3
 pipeline:
+  protocol: jsonl_v2  # legacy 仅接收旧 JSON 数组，旧配置未指定时沿用 legacy
+  tombstone_ttl: 30s  # 进程退出和已关闭流的保护时长
+  max_tombstones: 4096
+  max_streams: 4096  # 活跃、已关闭流分别限额
   workers: 4  # 每个分片一个 Worker，queue_size 为所有分片共享的总容量
   queue_size: 32
   reserved_percent: 25  # 0 保留共享 FIFO 模式
@@ -72,3 +76,6 @@ pipeline:
     detectors:
       system: {failures: 5}
       network: {failures: 5}
+
+# 可信任务登记示例见 docs/wallet-control/contract.md。空表只观测，不授权行为阻断。
+task_bindings: []

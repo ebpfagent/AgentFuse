@@ -26,7 +26,7 @@ func (p *PtraceDetect) Solve(_ context.Context, e *model.AggregatedEvent) (solut
 		return solution.SevInfo, ""
 	}
 	for _, dbg := range p.debuggers {
-		if e.Comm == dbg {
+		if e.V2 == nil && e.Comm == dbg {
 			return solution.SevInfo, ""
 		}
 	}

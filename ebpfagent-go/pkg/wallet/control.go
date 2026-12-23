@@ -34,9 +34,13 @@ type ActionResult struct {
 }
 
 type ControlStatus struct {
-	ID           string         `json:"incident_id"`
-	State        string         `json:"state"`
-	Freeze       bool           `json:"freeze_on_trip,omitempty"`
+	Behavior *BehaviorEvidence `json:"behavior,omitempty"`
+	ID       string            `json:"incident_id"`
+	State    string            `json:"state"`
+	Freeze   bool              `json:"freeze_on_trip,omitempty"`
+	// Nil denotes a legacy ledger. Once a freeze may have reached the
+	// executor, a later probe or retry cannot erase the need to thaw.
+	ThawRequired *bool          `json:"thaw_required,omitempty"`
 	Trigger      string         `json:"trigger"`
 	Opened       time.Time      `json:"opened_at"`
 	Checked      time.Time      `json:"checked_at,omitempty"`
@@ -100,19 +104,47 @@ func (s Status) tripReason() string {
 	return ""
 }
 
+func (c *ControlStatus) behaviorOnly() bool {
+	return c != nil && c.Behavior != nil && c.Trigger == "behavior/"+c.Behavior.Rule
+}
+
 func ensureGuard(ctx context.Context, cfg Config, l *Ledger, s Status) error {
+	return ensureGuardFor(ctx, cfg, l, s, nil, nil)
+}
+
+func ensureGuardFor(ctx context.Context, cfg Config, l *Ledger, s Status, g *BehaviorGuard, hit *BehaviorEvidence) error {
 	c := s.Control
 	if c == nil || c.State == "resolved" {
 		trigger := s.tripReason()
 		if trigger == "" {
-			return nil
+			if hit == nil {
+				return nil
+			}
+			trigger = "behavior/" + hit.Rule
+		} else {
+			hit = nil
 		}
 		// v1 retains the original stable command ID for backwards compatibility.
 		id := s.Instance
 		if cfg.ControlVersion == 2 {
 			id = newID()
 		}
-		c = &ControlStatus{ID: id, State: "tripping", Trigger: trigger, Freeze: cfg.Freeze, Opened: l.now().UTC()}
+		c = &ControlStatus{ID: id, State: "tripping", Trigger: trigger, Behavior: hit, Freeze: hit == nil && cfg.Freeze, Opened: l.now().UTC()}
+		if cfg.ControlVersion == 2 {
+			c.ThawRequired = new(bool)
+		}
+	}
+	if c.behaviorOnly() {
+		// An independent budget violation always takes precedence, even if
+		// the behavioral lease expired while the guard was running.
+		if reason := s.tripReason(); reason != "" {
+			c.Trigger, c.Freeze = reason, cfg.Freeze
+		} else if !g.authorized(c, cfg, l.now()) {
+			return errors.New("behavior guard binding expired, changed or not loaded; incident remains latched")
+		}
+	}
+	if cfg.ControlVersion == 2 {
+		c.restoreThawRequirement()
 	}
 	// Save desired state before sending any IPC. A restart can safely reassert it.
 	if c.State == "recovering" {
@@ -129,11 +161,7 @@ func ensureGuard(ctx context.Context, cfg Config, l *Ledger, s Status) error {
 			c.Actions[0].State = "applied"
 		}
 	} else {
-		actions := []string{blockEgress}
-		if c.Freeze {
-			actions = append(actions, freezeTarget)
-		}
-		c.Capabilities, c.Actions, err = runPlan(ctx, cfg, c.ID+"/block", actions)
+		c.Capabilities, c.Actions, err = l.tripV2(ctx, cfg, c)
 	}
 	c.Checked, c.Error, c.State = l.now().UTC(), "", "block_verified"
 	if err != nil {
@@ -159,16 +187,16 @@ func (l *Ledger) ResumeGuard(ctx context.Context, cfg Config) error {
 		return errors.New("resolve exhausted budgets and unsettled usage before resuming")
 	}
 	c := s.Control
+	c.restoreThawRequirement()
 	c.State = "recovering"
 	if err := l.saveControl(*c); err != nil {
 		return err
 	}
 	actions := []string{allowEgress}
-	// The command may have reached the executor even if its last result was unavailable.
-	if c.Freeze {
+	if *c.ThawRequired {
 		actions = []string{thawTarget, allowEgress}
 	}
-	c.Capabilities, c.Actions, err = runPlan(ctx, cfg, c.ID+"/resume", actions)
+	c.Capabilities, c.Actions, err = runRecovery(ctx, cfg, c.ID+"/resume", actions)
 	c.Checked, c.Error = l.now().UTC(), ""
 	if err == nil {
 		c.State = "resolved"
@@ -182,51 +210,118 @@ func (l *Ledger) ResumeGuard(ctx context.Context, cfg Config) error {
 	return err
 }
 
-func runPlan(ctx context.Context, cfg Config, id string, actions []string) ([]string, []ActionResult, error) {
+// Older incidents only kept the last reply. A local unsupported result
+// on the trip itself proves that freeze was omitted from that plan. Missing
+// replies, interrupted trips and recovery results cannot provide that proof.
+func (c *ControlStatus) restoreThawRequirement() {
+	if c.ThawRequired != nil {
+		return
+	}
+	required := c.Freeze
+	if c.State == "block_unconfirmed" && slices.Contains(c.Actions, ActionResult{freezeTarget, "unsupported"}) {
+		required = false
+	}
+	c.ThawRequired = &required
+}
+
+// CheckGuardCapabilities also powers the read-only doctor command. Never
+// apply a restriction for which the executor has no matching undo action.
+func CheckGuardCapabilities(caps []string, freeze bool) error {
+	actions := []string{blockEgress, allowEgress}
+	if freeze {
+		actions = append(actions, freezeTarget, thawTarget)
+	}
+	for _, action := range actions {
+		if !slices.Contains(caps, action) {
+			return fmt.Errorf("executor lacks required capability %s", action)
+		}
+	}
+	return nil
+}
+
+func (l *Ledger) tripV2(ctx context.Context, cfg Config, c *ControlStatus) ([]string, []ActionResult, error) {
 	caps, err := ProbeControl(ctx, cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	supported := make([]string, 0, len(actions))
-	var missing []ActionResult
-	for _, action := range actions {
-		if slices.Contains(caps, action) {
-			supported = append(supported, action)
-		} else {
-			missing = append(missing, ActionResult{Action: action, State: "unsupported"})
+	if err := CheckGuardCapabilities(caps, false); err != nil {
+		return caps, []ActionResult{{blockEgress, "unsupported"}}, err
+	}
+	actions := []string{blockEgress}
+	var degraded error
+	if c.Freeze {
+		degraded = CheckGuardCapabilities(caps, true)
+		if degraded == nil {
+			actions = append(actions, freezeTarget)
+			if !*c.ThawRequired {
+				// Persist before sending: even a crash or a lost ACK must
+				// leave the next resume on the conservative path.
+				*c.ThawRequired = true
+				if err := l.saveControl(*c); err != nil {
+					return caps, nil, fmt.Errorf("persist freeze intent: %w", err)
+				}
+			}
 		}
 	}
-	// A partially available trip can still stop some work. Recovery requires every step.
-	if len(supported) == 0 || slices.Contains(actions, allowEgress) && len(missing) > 0 {
-		return caps, missing, errors.New("executor lacks required control capabilities")
+	if c.behaviorOnly() && !l.now().Before(c.Behavior.Binding.ExpiresAt) {
+		return caps, nil, errors.New("task binding expired during control probe")
 	}
-	ack, err := requestControl(ctx, cfg, commandV2{ID: id + planSuffix(supported), Target: cfg.Target, Type: "ensure", Actions: supported})
-	if err != nil {
-		return caps, unknownControlResults(supported, missing), err
+	results, err := sendPlan(ctx, cfg, c.ID+"/block", actions)
+	if degraded != nil {
+		// Preserve the network protection and report the incomplete trip.
+		results = append(results, ActionResult{freezeTarget, "unsupported"})
+		err = errors.Join(err, degraded)
 	}
-	if len(ack.Actions) != len(supported) {
-		return caps, unknownControlResults(supported, missing), errors.New("executor returned incomplete action results")
-	}
-	for i, a := range ack.Actions {
-		if a.Action != supported[i] || (a.State != "applied" && a.State != "failed" && a.State != "accepted" && a.State != "unknown") {
-			return caps, unknownControlResults(supported, missing), errors.New("executor returned mismatched action results")
-		}
-	}
-	results := append(ack.Actions, missing...)
-	for _, a := range results {
-		if a.State != "applied" {
-			return caps, results, fmt.Errorf("executor did not verify %s", a.Action)
-		}
-	}
-	return caps, results, nil
+	return caps, results, err
 }
 
-func unknownControlResults(actions []string, missing []ActionResult) []ActionResult {
-	results := make([]ActionResult, 0, len(actions)+len(missing))
+// Recovery is all-or-nothing at dispatch. Never send allow while a
+// required thaw is unavailable.
+func runRecovery(ctx context.Context, cfg Config, id string, actions []string) ([]string, []ActionResult, error) {
+	caps, err := ProbeControl(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	var missing []ActionResult
+	for _, action := range actions {
+		if !slices.Contains(caps, action) {
+			missing = append(missing, ActionResult{action, "unsupported"})
+		}
+	}
+	if len(missing) > 0 {
+		return caps, missing, fmt.Errorf("executor lacks required recovery capability %s", missing[0].Action)
+	}
+	results, err := sendPlan(ctx, cfg, id, actions)
+	return caps, results, err
+}
+
+func sendPlan(ctx context.Context, cfg Config, id string, actions []string) ([]ActionResult, error) {
+	ack, err := requestControl(ctx, cfg, commandV2{ID: id + planSuffix(actions), Target: cfg.Target, Type: "ensure", Actions: actions})
+	if err != nil {
+		return unknownControlResults(actions), err
+	}
+	if len(ack.Actions) != len(actions) {
+		return unknownControlResults(actions), errors.New("executor returned incomplete action results")
+	}
+	for i, a := range ack.Actions {
+		if a.Action != actions[i] || (a.State != "applied" && a.State != "failed" && a.State != "accepted" && a.State != "unknown") {
+			return unknownControlResults(actions), errors.New("executor returned mismatched action results")
+		}
+	}
+	for _, a := range ack.Actions {
+		if a.State != "applied" {
+			return ack.Actions, fmt.Errorf("executor did not verify %s", a.Action)
+		}
+	}
+	return ack.Actions, nil
+}
+
+func unknownControlResults(actions []string) []ActionResult {
+	results := make([]ActionResult, 0, len(actions))
 	for _, action := range actions {
 		results = append(results, ActionResult{Action: action, State: "unknown"})
 	}
-	return append(results, missing...)
+	return results
 }
 
 func planSuffix(actions []string) string {

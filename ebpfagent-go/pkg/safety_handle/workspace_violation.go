@@ -40,7 +40,7 @@ func (w *WorkspaceViolation) Solve(ctx context.Context, e *model.AggregatedEvent
 	// 精确匹配进程名（防伪装）
 	procName := e.Comm
 	for _, p := range w.allowedProcesses {
-		if procName == p {
+		if e.V2 == nil && procName == p {
 			return solution.SevInfo, ""
 		}
 	}

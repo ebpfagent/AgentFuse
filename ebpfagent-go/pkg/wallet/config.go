@@ -20,6 +20,7 @@ const (
 
 // Config binds one wallet to an explicitly managed scope and currency.
 type Config struct {
+	BehaviorBlockRules []string `yaml:"behavior_block_rules"`
 	// CodexResponses enables the restricted Codex exec request profile.
 	CodexResponses bool `yaml:"codex_responses"`
 	// ClaudeCodeText opts into a deliberately restricted, non-thinking CLI profile.
@@ -161,6 +162,9 @@ func (c *Config) validate(mode string) error {
 		if c.Reservation.Mode == "incremental" && !limits.Enabled {
 			return errors.New("incremental reservation requires runtime protection for every session")
 		}
+	}
+	if err := c.validateBehavior(); err != nil {
+		return err
 	}
 	switch mode {
 	case "gateway":

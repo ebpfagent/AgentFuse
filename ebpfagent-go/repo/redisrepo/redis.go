@@ -2,10 +2,12 @@ package redisrepo
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"time"
 
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 	"github.com/redis/go-redis/v9"
@@ -29,14 +31,22 @@ func New(cfg *settings.RedisConfig) (*Redisrepo, error) {
 	return &Redisrepo{client: client}, nil
 }
 
-// agentID+PID组合键
-func keyName(agentID string, pid uint32) string {
-	return fmt.Sprintf("%sagent:%s:pid:%d", KeyPrefix, agentID, pid)
+var _ solution.AgentMapper = (*Redisrepo)(nil)
+
+// Versioned namespaces prevent collisions with existing unversioned keys.
+func keyName(k model.Subject) string {
+	if k.BootID != "" {
+		return fmt.Sprintf("%sv2:%s:%d:%d", KeyPrefix, base64.RawURLEncoding.EncodeToString([]byte(k.BootID)), k.TGID, k.ProcessStartBoottimeNs)
+	}
+	return fmt.Sprintf("%sv1:%s:%d", KeyPrefix, base64.RawURLEncoding.EncodeToString([]byte(k.Comm)), k.PID)
 }
 
 // 存储、更新状态
-func (r *Redisrepo) Isolation(ctx context.Context, agentID string, pid uint32, prompt string, state int) error {
-	key := keyName(agentID, pid)
+func (r *Redisrepo) Isolation(ctx context.Context, k model.Subject, prompt string, state int) error {
+	if !k.Valid() {
+		return model.ErrIdentity
+	}
+	key := keyName(k)
 	repo := &solution.AgentRepository{
 		Prompt:         prompt,
 		State:          state,
@@ -46,12 +56,15 @@ func (r *Redisrepo) Isolation(ctx context.Context, agentID string, pid uint32, p
 	if err != nil {
 		return fmt.Errorf("marshal repo: %w", err)
 	}
-	return r.client.Set(ctx, key, data, 0).Err()
+	return r.client.Set(ctx, key, data, 15*time.Minute).Err()
 }
 
 // 获取状态
-func (r *Redisrepo) Get(ctx context.Context, agentID string, pid uint32) (*solution.AgentRepository, error) {
-	key := keyName(agentID, pid)
+func (r *Redisrepo) Get(ctx context.Context, k model.Subject) (*solution.AgentRepository, error) {
+	if !k.Valid() {
+		return nil, model.ErrIdentity
+	}
+	key := keyName(k)
 	data, err := r.client.Get(ctx, key).Bytes()
 	if err == redis.Nil {
 		return nil, nil
@@ -67,8 +80,11 @@ func (r *Redisrepo) Get(ctx context.Context, agentID string, pid uint32) (*solut
 }
 
 // 删除
-func (r *Redisrepo) Delete(ctx context.Context, agentID string, pid uint32) error {
-	key := keyName(agentID, pid)
+func (r *Redisrepo) Delete(ctx context.Context, k model.Subject) error {
+	if !k.Valid() {
+		return model.ErrIdentity
+	}
+	key := keyName(k)
 	return r.client.Del(ctx, key).Err()
 }
 

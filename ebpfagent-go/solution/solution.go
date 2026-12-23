@@ -7,7 +7,7 @@ import (
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 )
 
-// 存储每个agentID, PID组合的状态信息
+// 存储每个独立进程实例的状态信息
 type AgentRepository struct {
 	Prompt         string    `json:"prompt"`
 	State          int       `json:"state"`
@@ -16,9 +16,9 @@ type AgentRepository struct {
 
 // 隔离业务接口，抽象存储后端
 type AgentMapper interface {
-	Isolation(ctx context.Context, agentID string, pid uint32, prompt string, state int) error
-	Get(ctx context.Context, agentID string, pid uint32) (*AgentRepository, error)
-	Delete(ctx context.Context, agentID string, pid uint32) error
+	Isolation(ctx context.Context, key model.Subject, prompt string, state int) error
+	Get(ctx context.Context, key model.Subject) (*AgentRepository, error)
+	Delete(ctx context.Context, key model.Subject) error
 	// 关闭，等待后台任务退出
 	Shutdown(ctx context.Context) error
 }
@@ -137,4 +137,10 @@ func Arrival(ctx context.Context) time.Time {
 		return c.ArrivalTime()
 	}
 	return time.Now()
+}
+
+// ProcessLifecycleHandler releases state for exactly one instance.
+// Called by its owning worker, including when idle state expires.
+type ProcessLifecycleHandler interface {
+	OnProcessExit(context.Context, model.Subject) error
 }

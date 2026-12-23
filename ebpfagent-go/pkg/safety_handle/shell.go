@@ -51,7 +51,7 @@ func (s *DealShell) Solve(_ context.Context, e *model.AggregatedEvent) (solution
 	}
 
 	for _, ag := range s.agentProcessNames {
-		if e.Comm == ag {
+		if e.V2 == nil && e.Comm == ag {
 			return solution.SevInfo, ""
 		}
 	}

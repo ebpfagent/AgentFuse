@@ -113,6 +113,25 @@ func (h *history) push(v occurrence, e *model.AggregatedEvent, targets bool) {
 	}
 	h.events[(h.head+h.size)%len(h.events)] = v
 	h.size++
+	// V2 supplies one syscall per line. Compare only monotonic timestamps
+	// in this process instance. Equal timestamps do not imply duplicates.
+	if e.V2 != nil {
+		t := e.V2.EventMonotonicNs
+		switch {
+		case t == nil:
+			h.ordered = 0
+			h.orderGap = solution.MissingTime
+		case h.size > 1 && *t <= h.lastKernel:
+			h.ordered = 0
+			h.orderGap = solution.Unordered
+		default:
+			h.ordered++
+		}
+		if t != nil {
+			h.lastKernel = max(h.lastKernel, *t)
+		}
+		return
+	}
 	// A gap, an aggregate or an ambiguous timestamp breaks the chain.
 	switch {
 	case e.Count != 1:
@@ -295,7 +314,7 @@ func (w *windows) observe(e *model.AggregatedEvent, now time.Time, hash uint64, 
 			return
 		}
 		v := result(r.id, r.cause, b.lo.value(), threshold, w.width)
-		if r.id != "io.total" {
+		if r.id != "io.total" && r.id != "io.requests" {
 			v.Target = hash
 		}
 		b.annotate(v)
@@ -324,6 +343,14 @@ func (w *windows) observe(e *model.AggregatedEvent, now time.Time, hash uint64, 
 	check(l.total, total, false)
 	if period := h.period(l.cycles, &s.scratch); period >= 2 {
 		r := result("system.periodic", errCycle, uint64(l.cycles), uint64(l.cycles), w.width)
+		if e.V2 != nil {
+			r.RuleID = "system.syscall_period"
+			r.Severity = solution.SevInfo
+			r.Message = "观察到重复的系统调用类型序列，操作目标与执行结果未知"
+			if now.Before(h.until) {
+				r.Degrade(solution.EvidencePartial, h.missing)
+			}
+		}
 		r.Evidence = []solution.Evidence{{Kind: "period", Value: uint64(period)}}
 		hit = true
 		out = combine(out, r)

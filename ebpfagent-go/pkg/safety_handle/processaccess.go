@@ -17,7 +17,7 @@ func NewProcAccess() *ProcAccess { return &ProcAccess{} }
 func (p *ProcAccess) Name() string { return "ProcAccess" }
 
 func otherMemory(e *model.AggregatedEvent) bool {
-	if e.PID == 0 || !strings.HasPrefix(e.Path, "/proc/") || !strings.HasSuffix(e.Path, "/mem") {
+	if e.V2 != nil || e.PID == 0 || !strings.HasPrefix(e.Path, "/proc/") || !strings.HasSuffix(e.Path, "/mem") {
 		return false
 	}
 	pid, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(e.Path, "/proc/"), "/mem"), 10, 32)

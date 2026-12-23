@@ -17,6 +17,7 @@ type pending struct {
 	active      []*link
 	first, size int
 }
+
 type link struct {
 	value item
 	next  *link
@@ -30,6 +31,7 @@ func newPending(n int) *pending {
 	}
 	return r
 }
+
 func (r *pending) push(v item) {
 	x := r.free
 	r.free = x.next
@@ -45,6 +47,7 @@ func (r *pending) push(v item) {
 	}
 	r.tails[k] = x
 }
+
 func (r *pending) pop() item {
 	x := r.active[r.first]
 	v := x.value
@@ -66,6 +69,9 @@ func (r *pending) pop() item {
 }
 
 type worker struct {
+	maintenance                                    chan struct{}
+	instances                                      index[model.ProcessKey, processState]
+	maxInstances                                   int
 	inbox                                          chan item
 	reserved                                       chan struct{}
 	pending                                        *pending
@@ -77,16 +83,41 @@ func maximum(dst *atomic.Int64, v int64) {
 	for old := dst.Load(); old < v && !dst.CompareAndSwap(old, v); old = dst.Load() {
 	}
 }
-func (w *worker) next() (item, bool) {
+
+// Schedule a bounded idle sweep without touching state from the ticker.
+func (p *Pipeline) Maintain() {
+	for i := range p.queues {
+		select {
+		case p.queues[i].maintenance <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *Pipeline) receive(w *worker) (item, bool) {
+	for {
+		if len(w.inbox) != 0 {
+			v, ok := <-w.inbox
+			return v, ok
+		}
+		select {
+		case v, ok := <-w.inbox:
+			return v, ok
+		case <-w.maintenance:
+			p.expireIdle(w, p.life.now())
+		}
+	}
+}
+
+func (p *Pipeline) next(w *worker) (item, bool) {
 	r := w.pending
 	if r == nil {
-		v, ok := <-w.inbox
-		return v, ok
+		return p.receive(w)
 	}
 	// Pull one snapshot, not an endless stream. Pending entries still own
 	// their original credits. A closed inbox must also drain this local ring.
 	if r.size == 0 {
-		v, ok := <-w.inbox
+		v, ok := p.receive(w)
 		if !ok || len(w.inbox) == 0 {
 			return v, ok
 		}
@@ -97,9 +128,10 @@ func (w *worker) next() (item, bool) {
 	}
 	return r.pop(), true
 }
+
 func (p *Pipeline) work(w *worker) {
 	for {
-		v, ok := w.next()
+		v, ok := p.next(w)
 		if !ok {
 			return
 		}
@@ -117,6 +149,12 @@ func (p *Pipeline) work(w *worker) {
 			maximum(&w.maxWait, wait)
 			p.process(&v, w)
 			w.runNS.Add(time.Since(start).Nanoseconds())
+		} else if m := v.event.V2; m != nil {
+			// A canceled record must not join two successive runs. Never
+			// initialize a process or a detector window for a canceled item.
+			if state := w.instances.entries[m.Key]; state != nil {
+				state.value.generation = 0
+			}
 		} else {
 			// A canceled item may be followed by a different live context.
 			for i := range p.checks {
@@ -128,6 +166,7 @@ func (p *Pipeline) work(w *worker) {
 		}
 	}
 }
+
 func (p *Pipeline) cancelGap(c *check, v *item) {
 	defer func() {
 		if recover() != nil {
@@ -172,6 +211,7 @@ type ShardStats struct {
 	EventsPerSecond, Utilization                                     float64
 	Hot                                                              bool
 }
+
 type ScheduleStats struct {
 	Shards                                                     []ShardStats
 	SharedUsed, SharedCapacity, ReservedUsed, ReservedCapacity int

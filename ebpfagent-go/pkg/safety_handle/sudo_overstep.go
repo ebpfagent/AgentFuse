@@ -64,7 +64,7 @@ func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.
 
 	// 包管理器和配置管理工具对sudoers的访问是正常的
 	for _, pm := range s.packageManagers {
-		if e.Comm == pm {
+		if e.V2 == nil && e.Comm == pm {
 			if sys == "read" || sys == "openat" {
 				return solution.SevInfo, ""
 			}
