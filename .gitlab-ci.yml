@@ -1,0 +1,70 @@
+stages:
+  - build
+  - verify
+
+# Keep language-specific images, runner tags and setup local to each template.
+.go-job:
+  image: golang:1.26-bookworm
+  tags:
+    - agentfuse-go
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    # An open merge request already gets its own pipeline for the same push.
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+  variables:
+    GOTOOLCHAIN: "local"
+    GOWORK: "off"
+    GOMODCACHE: "$CI_PROJECT_DIR/.cache/go-mod"
+  cache: &go-modules
+    key:
+      files:
+        - ebpfagent-go/go.sum
+      prefix: go-1.26
+    paths:
+      - .cache/go-mod/
+    policy: pull
+  before_script:
+    - cd ebpfagent-go
+    - go version
+    - go mod download
+
+go-build:
+  extends: .go-job
+  stage: build
+  cache:
+    <<: *go-modules
+    policy: pull-push
+  script:
+    - go mod verify
+    - go build -mod=readonly ./...
+
+go-test:
+  extends: .go-job
+  stage: verify
+  script:
+    - GOBIN="$CI_PROJECT_DIR/.ci-bin" go install gotest.tools/gotestsum@v1.12.3
+    - '"$CI_PROJECT_DIR/.ci-bin/gotestsum" --format standard-verbose --junitfile "$CI_PROJECT_DIR/go-tests.xml" -- -mod=readonly -count=1 ./...'
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - go-tests.xml
+    reports:
+      junit: go-tests.xml
+
+go-vet:
+  extends: .go-job
+  stage: verify
+  script:
+    - go vet -mod=readonly ./...
+
+go-race:
+  extends: .go-job
+  stage: verify
+  variables:
+    CGO_ENABLED: "1"
+  script:
+    - go test -mod=readonly -race -count=1 ./...
