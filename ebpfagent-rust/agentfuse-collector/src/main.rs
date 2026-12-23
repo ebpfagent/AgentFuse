@@ -65,6 +65,8 @@ impl FuseAction {
 #[derive(Debug)]
 struct Cli {
     ebpf_path: String,
+    task_id: Option<String>,
+    guard_events: bool,
     pid: u32,
     window_sec: u64,
     max_events: u64,
@@ -77,6 +79,10 @@ struct Cli {
 
 #[derive(Serialize)]
 struct FuseAlert {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    cgroup_id: u64,
+    sequence: u64,
     schema_version: u32,
     stream_id: String,
     boot_id: String,
@@ -91,10 +97,38 @@ struct FuseAlert {
     timestamp_ns: u64,
 }
 
+fn task_inode(id: &str, pid: u32) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    if id.is_empty()
+        || id.len() > 48
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, 45 | 95))
+    {
+        bail!("invalid task ID");
+    }
+    let cg = std::path::Path::new("/sys/fs/cgroup/agentfuse").join(id);
+    let inode = cg.metadata()?.ino();
+    let members = std::fs::read_to_string(cg.join("cgroup.procs"))?;
+    if !members.lines().any(|line| line.parse::<u32>() == Ok(pid)) || cg.metadata()?.ino() != inode
+    {
+        bail!("process does not belong to the requested task");
+    }
+    Ok(inode)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = parse_args()?;
     let process = process_identity::ProcessHandle::open(cli.pid)?;
+    let task_cgroup = cli
+        .task_id
+        .as_deref()
+        .map(|id| task_inode(id, cli.pid))
+        .transpose()?;
+    if task_cgroup.is_some() && process.exited()? {
+        bail!("process exited during task binding");
+    }
     let layout = process_identity::offsets(&std::fs::read("/sys/kernel/btf/vmlinux")?)?;
     let mut bpf = Ebpf::load_file(&cli.ebpf_path)
         .with_context(|| format!("failed to load eBPF object: {}", cli.ebpf_path))?;
@@ -194,6 +228,7 @@ async fn main() -> Result<()> {
     let mut terminated = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut reason = "interrupted";
     let mut sequence = 0u64;
+    let mut emitted = 0u64;
     loop {
         tokio::select! {
             _ = terminated.recv() => {
@@ -204,7 +239,12 @@ async fn main() -> Result<()> {
                 if process.exited()? {
                     reason = "process_exit";
                     if let Some(start) = observed_start { policy.retire(cli.pid, start); }
-                    println!("{}", serde_json::json!({"schema_version":2,"kind":"process_exit","stream_id":stream_id,"boot_id":process.boot_id,"tgid":cli.pid,"process_start_boottime_ns":observed_start,"process_start_ticks":process.start_ticks,"source":"pidfd","timestamp_source":"userspace_observation"}));
+                    sequence += 1;
+                    let mut exit = serde_json::json!({"schema_version":2,"kind":"process_exit","sequence":sequence,"stream_id":stream_id,"boot_id":process.boot_id,"tgid":cli.pid,"process_start_boottime_ns":observed_start,"process_start_ticks":process.start_ticks,"source":"pidfd","timestamp_source":"userspace_observation"});
+                    if let Some(id) = &cli.task_id {
+                        exit["task_id"] = serde_json::json!(id);
+                    }
+                    println!("{exit}");
                     break;
                 }
             }
@@ -224,19 +264,35 @@ async fn main() -> Result<()> {
                     let Some(event) = decode_event(&raw) else { invalid_frames += 1; continue };
                     if process.exited()? { after_exit += 1; continue; }
                     if event.tgid != cli.pid || event.process_start_boottime_ns == 0 || event.process_start_boottime_ns / (1_000_000_000 / process.ticks_per_second) != process.start_ticks { identity_rejected += 1; continue; }
+                    if task_cgroup.is_some_and(|id| id != event.cgroup_id) {
+                        identity_rejected += 1;
+                        continue;
+                    }
                     if observed_start.is_some_and(|start| start != event.process_start_boottime_ns) { bail!("process identity changed; refusing mixed instances"); }
                     observed_start = Some(event.process_start_boottime_ns);
                     sequence += 1;
+                    emitted += 1;
                     let event_kind = match event.event_type {1=>"execve_enter",2=>"connect_enter",3=>"write_enter",4=>"sendto_enter",5=>"thread_exit",_=>"unknown"};
+                    let event_kind = if cli.guard_events {
+                        event_kind.strip_suffix("_enter").unwrap_or(event_kind)
+                    } else { event_kind };
                     let comm_end=event.comm.iter().position(|b|*b==0).unwrap_or(event.comm.len());
-                    println!("{}",serde_json::json!({"schema_version":2,"kind":"process_event","stream_id":stream_id,"sequence":sequence,"boot_id":process.boot_id,"tgid":event.tgid,"tid":event.pid,"process_start_boottime_ns":event.process_start_boottime_ns,"event_monotonic_ns":event.timestamp_ns,"cgroup_id":event.cgroup_id,"comm":String::from_utf8_lossy(&event.comm[..comm_end]),"event_type":event_kind,"requested_bytes":event.bytes,"fd":event.fd,"dst_port":u16::from_be(event.dst_port_be)}));
+                    let mut row=serde_json::json!({"schema_version":2,"kind":"process_event","stream_id":stream_id,"sequence":sequence,"boot_id":process.boot_id,"tgid":event.tgid,"tid":event.pid,"process_start_boottime_ns":event.process_start_boottime_ns,"event_monotonic_ns":event.timestamp_ns,"cgroup_id":event.cgroup_id,"comm":String::from_utf8_lossy(&event.comm[..comm_end]),"event_type":event_kind,"requested_bytes":event.bytes,"fd":event.fd,"dst_port":u16::from_be(event.dst_port_be)});
+                    if let Some(id) = &cli.task_id {
+                        row["task_id"] = serde_json::json!(id);
+                    }
+                    println!("{row}");
                     if let Some(trigger) = policy.observe(to_policy_event(&event)) {
                         let reason = match trigger.reason {
                             TriggerReason::EventRate => "event_rate",
                             TriggerReason::ByteVolume => "byte_volume",
                             TriggerReason::EventRateAndByteVolume => "event_rate_and_byte_volume",
                         };
+                        sequence += 1;
                         let alert = FuseAlert {
+                            task_id: cli.task_id.clone(),
+                            cgroup_id: event.cgroup_id,
+                            sequence,
                             schema_version:2,
                             stream_id:stream_id.clone(),
                             boot_id:process.boot_id.clone(),
@@ -271,7 +327,7 @@ async fn main() -> Result<()> {
         "{}",
         serde_json::json!({
             "event":"collector_summary","target_hits":total(1)?,"start_reads":total(2)?,"start_matches":total(3)?, "stream_id":stream_id, "reason": reason,
-            "emitted":sequence, "ring_drops":ring_drops, "invalid_frames":invalid_frames,
+            "emitted":emitted, "ring_drops":ring_drops, "invalid_frames":invalid_frames,
             "identity_rejected":identity_rejected, "after_exit":after_exit
         })
     );
@@ -285,6 +341,8 @@ fn parse_args() -> Result<Cli> {
         .ok_or_else(|| anyhow!("usage: agentfuse-collector <ebpf-object> --pid <PID> [options]"))?;
 
     let mut pid = None;
+    let mut task_id = None;
+    let mut guard_events = false;
     let mut window_sec = 10;
     let mut max_events = 120;
     let mut max_bytes = 8 * 1024 * 1024;
@@ -296,6 +354,8 @@ fn parse_args() -> Result<Cli> {
     while let Some(flag) = args.next() {
         let value = || anyhow!("missing value for {flag}");
         match flag.as_str() {
+            "--guard-events" => guard_events = true,
+            "--task-id" if task_id.is_none() => task_id = Some(args.next().ok_or_else(value)?),
             "--pid" => pid = Some(args.next().ok_or_else(value)?.parse()?),
             "--window-sec" => window_sec = args.next().ok_or_else(value)?.parse()?,
             "--max-events" => max_events = args.next().ok_or_else(value)?.parse()?,
@@ -320,6 +380,8 @@ fn parse_args() -> Result<Cli> {
 
     Ok(Cli {
         ebpf_path,
+        task_id,
+        guard_events,
         pid: pid.ok_or_else(|| anyhow!("--pid is required"))?,
         window_sec,
         max_events,
@@ -335,7 +397,9 @@ fn print_help() {
     println!(
         "agentfuse-collector <ebpf-object> --pid <PID>\n\
          Options:\n\
-           --window-sec <N>       sliding window in seconds (default 10)\n\
+           --guard-events          use syscall names for Go behavior rules
+\n           --task-id <ID>         require membership in this task cgroup
+\n           --window-sec <N>       sliding window in seconds (default 10)\n\
            --max-events <N>       egress events per window (default 120)\n\
            --max-bytes <N>        egress bytes per window (default 8388608)\n\
            --active-ttl-sec <N>   keep a 443 connection active for N seconds (default 120)\n\
