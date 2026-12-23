@@ -181,7 +181,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if a.len() < 2 || !valid_id(&a[1]) {
-        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task recoveries | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml]")
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task recoveries | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml] [--network-only]")
     }
     if matches!(a[0].as_str(), "inspect" | "cleanup") {
         if a.len() != 2 {
@@ -271,12 +271,9 @@ fn run(
     let identity = (meta.dev(), meta.ino());
     fs::create_dir_all(STATE)?;
     fs::set_permissions(STATE, fs::Permissions::from_mode(0o700))?;
-    let binding = format!(
-        "{}:{}:{}",
-        fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
-        identity.0,
-        identity.1
-    );
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let boot_id = boot_id.trim();
+    let binding = format!("{}:{}:{}", boot_id, identity.0, identity.1);
     let mut controller = control::Controller::create(
         &a[1],
         binding,
@@ -289,7 +286,15 @@ fn run(
     let endpoint = controller_uid
         .map(|value| control_endpoint::Endpoint::create(&a[1], value))
         .transpose()?;
-    let binding_info = json!({"target":a[1],"task_uid":uid,"cgroup":cg,"cgroup_device":identity.0,"cgroup_inode":identity.1,"control_socket":endpoint.as_ref().map(|e|e.path.to_string_lossy().to_string()),"control_uid":controller_uid,"control_peer_uid":0,"control_version":2});
+    let mut start = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut start) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let valid_from = start.tv_sec as u64 * 1_000_000_000 + start.tv_nsec as u64;
+    let binding_info = json!({"valid_from_monotonic_ns":valid_from,"boot_id":boot_id,"target":a[1],"task_uid":uid,"cgroup":cg,"cgroup_device":identity.0,"cgroup_inode":identity.1,"control_socket":endpoint.as_ref().map(|e|e.path.to_string_lossy().to_string()),"control_uid":controller_uid,"control_peer_uid":0,"control_version":2});
     eprintln!("{}", json!({"event":"task_binding","binding":binding_info}));
     let procs = OpenOptions::new()
         .write(true)

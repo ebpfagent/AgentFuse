@@ -110,12 +110,17 @@ fn config(id: &str, path: &Path, freeze: bool) -> Value {
 }
 
 pub fn cli(args: &[String]) -> Result<()> {
-    ensure!(
-        matches!(args.len(), 2 | 3)
-            && valid_id(&args[1])
-            && (args.len() == 2 || args[2] == "--yaml"),
-        "usage: task probe ID [--yaml]"
-    );
+    let usage = "usage: task probe ID [--yaml] [--network-only]";
+    ensure!(args.len() >= 2 && valid_id(&args[1]), usage);
+    let mut yaml = false;
+    let mut network_only = false;
+    for flag in &args[2..] {
+        match flag.as_str() {
+            "--yaml" if !yaml => yaml = true,
+            "--network-only" if !network_only => network_only = true,
+            _ => anyhow::bail!("{usage}"),
+        }
+    }
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "run probe as the delegated control user"
@@ -132,8 +137,8 @@ pub fn cli(args: &[String]) -> Result<()> {
                 .await
                 .context("control probe timed out")?
         })?;
-    let row = config(id, &path, freeze);
-    if args.len() == 3 {
+    let row = config(id, &path, freeze && !network_only);
+    if yaml {
         for (key, value) in row.as_object().unwrap() {
             println!("{key}: {value}");
         }

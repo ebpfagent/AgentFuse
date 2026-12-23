@@ -62,6 +62,11 @@ def check_probe(task, ctl, uid, gid, binding, caps):
         assert yaml.returncode == 0, yaml.stderr
         fields = [line.split(": ", 1) for line in yaml.stdout.splitlines()]
         assert {k: json.loads(v) for k, v in fields} == expected
+        net = probe(ctl.pw_uid, ctl.pw_gid, "--network-only", "--yaml")
+        assert net.returncode == 0, net.stderr
+        fields = [line.split(": ", 1) for line in net.stdout.splitlines()]
+        assert {k: json.loads(v) for k, v in fields} == dict(expected, freeze_on_trip=False)
+        assert probe(ctl.pw_uid, ctl.pw_gid, "--network-only", "--network-only").returncode != 0
         denied = probe(uid, gid)
         assert denied.returncode != 0 and not denied.stdout
         print("PASS control_probe", flush=True)

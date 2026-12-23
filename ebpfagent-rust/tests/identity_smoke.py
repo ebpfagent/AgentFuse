@@ -8,8 +8,10 @@ import tempfile
 import time
 
 ROOT=Path(__file__).resolve().parents[1]
-WORKER='''import os,sys,time,threading
+WORKER='''import os,sys,time,threading,socket
 sys.stdin.readline()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+ sock.connect(("127.0.0.1", 44443))
 f=os.open('/dev/null',os.O_WRONLY)
 def work():
  for _ in range(20):
@@ -34,7 +36,7 @@ def main():
         try:
             stat=Path(f'/proc/{worker.pid}/stat').read_text().rsplit(') ',1)[1].split()
             ticks=int(stat[19]);hz=os.sysconf('SC_CLK_TCK')
-            collector=subprocess.Popen([str(ROOT/'target/release/agentfuse-collector'),str(ROOT/'target/bpfel-unknown-none/release/agentfuse-ebpf'),'--pid',str(worker.pid),'--action','log'],stdout=output,stderr=errors)
+            collector=subprocess.Popen([str(ROOT/'target/release/agentfuse-collector'),str(ROOT/'target/bpfel-unknown-none/release/agentfuse-ebpf'),'--pid',str(worker.pid),'--action','log',"--api-ports","44443","--max-events","1"],stdout=output,stderr=errors)
             deadline=time.monotonic()+10
             while True:
                 errors.seek(0);log=errors.read()
@@ -49,6 +51,11 @@ def main():
             events=[x for x in rows if x['kind']=='process_event']
             exits=[x for x in rows if x['kind']=='process_exit']
             assert events and len(exits)==1
+            assert rows[-1] == exits[0]
+            assert {row["stream_id"] for row in rows} == {exits[0]["stream_id"]}
+            assert [row["sequence"] for row in rows] == list(range(1, len(rows)+1))
+            alerts = [row for row in rows if row["kind"] == "fuse_triggered"]
+            assert alerts and alerts[0]["sequence"] < events[-1]["sequence"]
             keys={(e['boot_id'],e['tgid'],e['process_start_boottime_ns']) for e in events}
             assert len(keys)==1 and next(iter(keys))[1]==worker.pid
             assert next(iter(keys))[2]//(1_000_000_000//hz)==ticks
