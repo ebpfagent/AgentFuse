@@ -104,17 +104,13 @@ impl ProcessHandle {
             return Err(std::io::Error::last_os_error().into());
         }
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        if hz <= 0 || !1_000_000_000u64.is_multiple_of(hz as u64) {
-            bail!("unsupported clock tick frequency")
-        }
         let mut h = Self {
             fd,
             start_ticks: 0,
             boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
                 .trim()
                 .to_string(),
-            ticks_per_second: hz as u64,
+            ticks_per_second: ticks_per_second()?,
         };
         if h.exited()? {
             bail!("target already exited")
@@ -163,6 +159,13 @@ pub fn parse_stat(s: &str) -> Result<u64> {
         .nth(19)
         .context("missing starttime")?
         .parse()?)
+}
+pub fn ticks_per_second() -> Result<u64> {
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 || !1_000_000_000u64.is_multiple_of(hz as u64) {
+        bail!("unsupported clock tick frequency")
+    }
+    Ok(hz as u64)
 }
 #[cfg(test)]
 mod tests {

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from runtime_smoke import BIN, OBJ, control, eventually
 
@@ -93,8 +93,7 @@ while time.monotonic() < end:
             wrong = subprocess.run([binary, obj, "--pid", str(os.getpid()), "--task-id", task],
                                    capture_output=True, text=True, timeout=3)
             assert wrong.returncode and "does not belong" in wrong.stderr and not wrong.stdout
-            collector = subprocess.Popen([binary, obj, *(["--guard-events"] if behavior else []),
-                                          "--pid", str(sender), "--task-id", task, "--action", "log"], stdout=events)
+            collector = subprocess.Popen([binary, obj, *(["--guard-events", "--all-processes"] if behavior else ["--pid", str(sender)]), "--task-id", task, "--action", "log"], stdout=events)
             eventually(lambda: os.fstat(events.fileno()).st_size > 0)
             row = json.loads(os.pread(events.fileno(), 4096, 0).splitlines()[0])
             assert row["task_id"] == task and row["kind"] == "process_event" and row["tgid"] == sender
@@ -131,22 +130,46 @@ ledger: ./data/wallet.db
             wallet("validate")
             wallet("doctor")
             if behavior:
-                expiry = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+                registered = json.loads(subprocess.check_output([BIN, "binding", task, "120"]))["task_bindings"][0]
+                assert registered["cgroup_id"] == binding["cgroup_inode"]
 
-                def analyze(inode):
+                def analyze(inode, live=False):
                     analysis = base / "analysis.yml"
                     analysis.write_text(f"""pipeline: {{protocol: jsonl_v2, log_format: json}}
 detect: {{max_total_io: 5, resource_window: 10s}}
 allow: {{min_alert_severity: low}}
-task_bindings:
-  - task_id: {task}
-    boot_id: {binding["boot_id"]}
-    cgroup_id: {inode}
-    valid_from_monotonic_ns: {binding["valid_from_monotonic_ns"]}
-    expires_at: "{expiry}"
-    target: {task}
+task_bindings: {json.dumps([dict(registered, cgroup_id=inode)])}
 """)
                     analysis.chmod(0o644)
+                    if live:
+                        # Keep both inputs open until Rust confirms the kernel block.
+                        with subprocess.Popen([binary, obj, "--task-id", task, "--all-processes",
+                                               "--guard-events"], stdout=subprocess.PIPE) as source:
+                            fd = source.stdout.fileno()
+                            try:
+                                with subprocess.Popen(
+                                    ["./client", "wallet", "guard", "-config", "guard.yml",
+                                     "-analysis-config", "analysis.yml", "-events-fd", str(fd)],
+                                    cwd=base, user=ctl.pw_uid, group=ctl.pw_gid, extra_groups=[],
+                                    env={"HOME": str(data), "PATH": "/usr/bin:/bin"},
+                                    pass_fds=(fd,), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guard:
+                                    try:
+                                        eventually(lambda: control(task, "status")["blocked"])
+                                        print("PASS live_behavior", flush=True)
+                                    finally:
+                                        source.terminate()
+                                        source.wait(timeout=3)
+                                        try:
+                                            out, err = guard.communicate(timeout=4)
+                                        except subprocess.TimeoutExpired:
+                                            guard.kill()
+                                            raise
+                                        assert guard.returncode == 0, (out, err)
+                            finally:
+                                if source.poll() is None:
+                                    source.terminate()
+                        return
                     with tempfile.TemporaryFile(mode="w+") as stream:
                         for record in rows:
                             stream.write(json.dumps(record) + "\n")
@@ -160,7 +183,7 @@ task_bindings:
                 assert not control(task, "status")["blocked"]
                 print("PASS mismatch_no_block", flush=True)
                 pending = True
-                analyze(binding["cgroup_inode"])
+                analyze(binding["cgroup_inode"], live=True)
                 incidents = wallet("incidents")
                 assert "behavior/io.requests" in incidents, incidents
                 assert json.loads(wallet("status"))["spent_micros"] == 0

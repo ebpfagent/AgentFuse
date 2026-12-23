@@ -17,6 +17,7 @@ const EVENT_WRITE: u32 = 3;
 const EVENT_SENDTO: u32 = 4;
 const EVENT_EXIT: u32 = 5;
 
+const AF_INET6: u16 = 10;
 const AF_INET: u16 = 2;
 const ARG0_OFF: usize = 16;
 const ARG1_OFF: usize = 24;
@@ -107,7 +108,7 @@ fn publish(event: &AgentFuseEvent) {
 static TARGET_PIDS: HashMap<u32, u64> = HashMap::with_max_entries(64, 0);
 // group_leader、start_boottime 偏移和每个时钟刻度的纳秒数由用户态写入。
 #[map]
-static IDENTITY_CONFIG: Array<u64> = Array::with_max_entries(5, 0);
+static IDENTITY_CONFIG: Array<u64> = Array::with_max_entries(6, 0);
 
 #[used]
 #[no_mangle]
@@ -204,7 +205,7 @@ fn handle_connect(ctx: TracePointContext) -> Result<u32, i64> {
     event.fd = fd_raw as i32;
     read_sockaddr(sockaddr_raw, addr_len_raw, &mut event);
 
-    if event.sockaddr_family == AF_INET {
+    if matches!(event.sockaddr_family, AF_INET | AF_INET6) {
         publish(&event);
     }
     Ok(0)
@@ -219,7 +220,9 @@ fn read_sockaddr(raw: u64, len: u64, event: &mut AgentFuseEvent) {
 
     if let Ok(addr) = unsafe { bpf_probe_read_user(ptr) } {
         event.sockaddr_family = addr.sin_family;
-        if addr.sin_family == AF_INET {
+        if addr.sin_family == AF_INET6 && len >= 28 {
+            event.dst_port_be = addr.sin_port;
+        } else if addr.sin_family == AF_INET {
             event.dst_port_be = addr.sin_port;
             event.dst_ip_be = addr.sin_addr;
         }
@@ -228,6 +231,17 @@ fn read_sockaddr(raw: u64, len: u64, event: &mut AgentFuseEvent) {
 
 #[inline(always)]
 fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
+    // Slot 5 is enabled only after all probes are attached.
+    let group = *IDENTITY_CONFIG.get(5)?;
+    let cg = if group != 0 {
+        let current = unsafe { bpf_get_current_cgroup_id() };
+        if current != group {
+            return None;
+        }
+        current
+    } else {
+        0
+    };
     // /proc 和 pidfd 使用采集器所在 PID 命名空间的编号。
     let mut ns = aya_ebpf::bindings::bpf_pidns_info { pid: 0, tgid: 0 };
     let rc = unsafe {
@@ -243,7 +257,11 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     }
     let pid = ns.pid;
     let tgid = ns.tgid;
-    let expected_ticks = *unsafe { TARGET_PIDS.get(&tgid) }?;
+    let expected_ticks = if group == 0 {
+        *unsafe { TARGET_PIDS.get(&tgid) }?
+    } else {
+        0
+    };
     count_stage(1);
     let leader_offset = *IDENTITY_CONFIG.get(0)?;
     let start_offset = *IDENTITY_CONFIG.get(1)?;
@@ -258,7 +276,7 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     }
     let start: u64 = unsafe { bpf_probe_read_kernel((leader + start_offset) as *const u64).ok()? };
     count_stage(2);
-    if start == 0 || start / tick_ns != expected_ticks {
+    if start == 0 || (group == 0 && start / tick_ns != expected_ticks) {
         return None;
     }
 
@@ -268,7 +286,11 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     event.tgid = tgid;
     event.timestamp_ns = unsafe { bpf_ktime_get_ns() };
     event.process_start_boottime_ns = start;
-    event.cgroup_id = unsafe { bpf_get_current_cgroup_id() };
+    event.cgroup_id = if group == 0 {
+        unsafe { bpf_get_current_cgroup_id() }
+    } else {
+        cg
+    };
     event.comm = bpf_get_current_comm().unwrap_or([0; 16]);
     Some(event)
 }

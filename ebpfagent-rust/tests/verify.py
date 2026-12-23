@@ -24,6 +24,7 @@ CASES = [
     ("tcp_smoke", "tcp_ipv4"),
     ("tcp_smoke --ipv6", "tcp_ipv6"),
     ("identity_smoke", "process_identity"),
+    ("tree_smoke", "task_trees"),
     ("access_smoke", "control_probe delegated_access"),
     ("monitor_smoke", "task_monitor"),
     ("resources_smoke", "task_resources"),

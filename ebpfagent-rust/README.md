@@ -236,3 +236,50 @@ sudo target/release/task recoveries
 命令只读扫描任务组及生命周期锁。locked 表示锁被占用，standby 表示同时存在接管标记。orphan_running 与 orphan_frozen 表示监督锁已释放，但任务仍有进程或仍被冻结。unverified 表示无法核实任务身份。上述状态均不允许清理。
 
 对 cleanup_candidate 项使用 sudo target/release/task inspect ID 复核，再按需执行 sudo target/release/task cleanup ID。清理时重新校验任务身份、生命周期锁、进程和冻结状态，保留审计记录。巡检不自动解冻、恢复网络或重建 eBPF 链接。
+
+## 整任务联调与真实用量
+
+[任务登记和进程树采集](PROCESS_EVENTS.md#整任务采集)支持同一任务内的多个进程。以下命令分别验证并发任务隔离、实时行为告警到内核阻断及显式恢复。第二项需要队友编译的 Go 主程序，测试只用本机流量。
+
+~~~bash
+sudo python3 tests/tree_smoke.py
+sudo python3 tests/guard_smoke.py /path/to/ebpfagent-go --behavior
+~~~
+
+通过 Go 的 wallet-codex 回放已有会话时，以普通用户运行。只汇总已完成且有采样的轮次，有计数缺口或不一致时返回错误。结果包含缓存输入，禁止将历史汇总作为实时任务的 priced_usage。不要提交会话原文。
+
+~~~bash
+/path/to/wallet-codex -replay "$ROLLOUT" | target/release/usage_summary
+~~~
+
+仅在 WSL 内 Codex 已登录、愿意使用一次模型额度时运行以下命令。它会创建独立任务和临时工作目录，在采集就绪后发起一次简短请求，核对 Go 用量与启动进程事件。该观察只关联这次启动的任务，不证明每条系统调用的计费归属，也不触发扣费。
+
+~~~bash
+python3 tests/codex_task.py /path/to/wallet-codex
+~~~
+
+## 追踪 Codex 增量与复现实验
+
+用普通用户指定单个正在写入的 Codex rollout JSONL 路径。启动时已有的完整行只建立基线。若文件为空，第一条有效计数作为基线，不回填。之后每 250 ms 检查追加内容，只输出完整的 token_count 累计差值。重复计数不输出，计数倒退、检测到截断或文件被替换时退出。重启重新建立基线，不补停机期间的记录。缓存输入已包含在输入中，推理 Token 不再额外相加。每条增量可能覆盖多个步骤，不能证明某笔请求或 WSL 任务归属。
+
+~~~bash
+target/release/usage_watch "$ROLLOUT" --once
+target/release/usage_watch "$ROLLOUT"
+~~~
+
+## 本地模型闭环
+
+本实验只走回环网络，不需要云端凭据。模型、推理服务和 Go 可执行文件自行准备，不入库。实测使用 llama-cpp-python 0.3.16 自带 llama.cpp 构建的 llama-server 与 Qwen2.5-0.5B-Instruct Q4_K_M GGUF。以普通用户在独立终端启动服务：
+
+~~~bash
+target/local-agent/build/bin/llama-server -m target/local-agent/model.gguf --host 127.0.0.1 --port 18080 -t 4 -c 2048 -np 1
+~~~
+
+在 Rust 目录用另一个终端执行。第一个参数为包含 Wallet Guard 的 Go 主程序。不要启用 Python 优化模式。
+
+~~~bash
+sudo python3 tests/local_agent.py target/guard-integration-go4 18080
+sudo python3 tests/local_agent.py target/guard-integration-go4 18080 25
+~~~
+
+受控 Python 客户端发起一次代码求值问答，不执行生成内容。核验同一个任务的 boot_id、cgroup、TGID、进程启动时间和模型端口。第一组人为注入 32 次工具日志写入，Go 通过事件批次检测 io.requests 并执行网络控制。第二组不注入写入，由测试驱动读取本地模型实际返回的 total_tokens，达到指定阈值时直接调用 Rust 控制协议 v2，低于阈值时测试报错。阈值组不经过 Go 计价，不能当作线上预算结算。两组都验证第二次连接失败、内核丢包增加、显式恢复及同一进程第三次成功推理。被拦截的请求不产生用量记录。客户端自报仅适用于受控实验，不接受为生产计费凭证。每次仅针对独立的临时任务，脚本结束后停止本地推理服务即可。
