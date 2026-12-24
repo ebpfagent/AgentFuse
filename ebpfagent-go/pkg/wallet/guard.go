@@ -59,9 +59,24 @@ func runTelemetry(ctx context.Context, mode string, cfg Config, ledger *Ledger, 
 		err   error
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// A caller may reuse or close the usage pipe as soon as we return.
+	// Only join readers that explicitly support interrupting an idle Read.
+	// A plain io.Reader (including stdin) can block indefinitely.
+	scanDone := make(chan struct{})
+	if reader, ok := input.(interface {
+		WithReadContext(context.Context) io.Reader
+	}); ok {
+		input = reader.WithReadContext(ctx)
+		defer func() {
+			cancel()
+			<-scanDone
+		}()
+	} else {
+		defer cancel()
+	}
 	frames := make(chan frame)
 	go func(frames chan<- frame) {
+		defer close(scanDone)
 		defer close(frames)
 		scanner := bufio.NewScanner(input)
 		scanner.Buffer(make([]byte, maxControlFrame), maxControlFrame)

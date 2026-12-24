@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -49,6 +50,13 @@ func main() {
 type streamFile struct {
 	ctx context.Context
 	f   *os.File
+}
+
+// WithReadContext binds a copy to the scanner's lifetime. Poll observes
+// cancellation even if the usage pipe is idle and its writer stays open.
+func (r streamFile) WithReadContext(ctx context.Context) io.Reader {
+	r.ctx = ctx
+	return r
 }
 
 func (r streamFile) wait(events int16) error {
