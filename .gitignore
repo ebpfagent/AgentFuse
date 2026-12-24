@@ -45,3 +45,9 @@ Thumbs.db
 *.pid.lock
 tmp/
 temp/
+
+# Local Go build outputs and CI reports
+/build/go/
+/.ci-bin/
+/.cache/go-mod/
+/go-tests.xml

@@ -4,7 +4,7 @@ stages:
 
 # Keep language-specific images, runner tags and setup local to each template.
 .go-job:
-  image: golang:1.26-bookworm
+  image: golang:1.26-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0
   tags:
     - agentfuse-go
   rules:
@@ -27,9 +27,7 @@ stages:
       - .cache/go-mod/
     policy: pull
   before_script:
-    - cd ebpfagent-go
-    - go version
-    - go mod download
+    - make go-setup
 
 go-build:
   extends: .go-job
@@ -38,15 +36,13 @@ go-build:
     <<: *go-modules
     policy: pull-push
   script:
-    - go mod verify
-    - go build -mod=readonly ./...
+    - make go-smoke
 
 go-test:
   extends: .go-job
   stage: verify
   script:
-    - GOBIN="$CI_PROJECT_DIR/.ci-bin" go install gotest.tools/gotestsum@v1.12.3
-    - '"$CI_PROJECT_DIR/.ci-bin/gotestsum" --format standard-verbose --junitfile "$CI_PROJECT_DIR/go-tests.xml" -- -mod=readonly -count=1 ./...'
+    - make go-test-report
   artifacts:
     when: always
     expire_in: 7 days
@@ -59,12 +55,10 @@ go-vet:
   extends: .go-job
   stage: verify
   script:
-    - go vet -mod=readonly ./...
+    - make go-vet
 
 go-race:
   extends: .go-job
   stage: verify
-  variables:
-    CGO_ENABLED: "1"
   script:
-    - go test -mod=readonly -race -count=1 ./...
+    - make go-race

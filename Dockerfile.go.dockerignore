@@ -1,0 +1,19 @@
+# Allow only Go source, build helpers and the public configuration fixtures.
+**
+!Makefile
+!scripts/build-go.sh
+!scripts/setup-go.sh
+!scripts/doctor.sh
+!ebpfagent-go/go.mod
+!ebpfagent-go/go.sum
+!ebpfagent-go/*.go
+!ebpfagent-go/cmd/**/*.go
+!ebpfagent-go/internal/**/*.go
+!ebpfagent-go/model/**/*.go
+!ebpfagent-go/pkg/**/*.go
+!ebpfagent-go/repo/**/*.go
+!ebpfagent-go/settings/**/*.go
+!ebpfagent-go/solution/**/*.go
+!ebpfagent-go/config/config.yml
+!ebpfagent-go/config/wallet*.example.yml
+!ebpfagent-go/config/codex.compare.json
