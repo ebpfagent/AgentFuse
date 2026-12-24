@@ -50,6 +50,7 @@ impl Standby {
     }
 
     pub fn finish(mut self) -> Result<()> {
+        // 主动通知备用进程正常退出。直接关闭通道会被当作主监督程序异常退出。
         self.channel.write_all(&[1])?;
         let mut status = 0;
         loop {

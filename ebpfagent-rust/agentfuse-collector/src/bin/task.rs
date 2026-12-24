@@ -80,6 +80,7 @@ impl control::Backend for Kernel<'_> {
         self.cg.join("cgroup.freeze").exists()
     }
     fn block(&mut self, value: bool) -> Result<()> {
+        // 远端解除阻断时，本地流量限制可能仍在生效。读回值也按两者的并集检查。
         self.map.set(0, u32::from(value || self.local), 0)?;
         if self.map.get(&0, 0)? != u32::from(value || self.local) {
             bail!("map verification failed")
@@ -384,6 +385,7 @@ fn run(
                 json!({"event":"shutdown_deferred","task_id":a[1],"reason":"waiting_for_task_exit"})
             );
         }
+        // 主进程退出后，后台子进程仍可能发包。等组内进程全部退出再结算。
         let completed = if history.pending() && leader_exit.is_some() && !populated(cg)? {
             leader_exit
         } else {
@@ -394,6 +396,7 @@ fn run(
         }
         let totals = read_totals()?;
         let blocked = block.get(&0, 0)? != 0;
+        // 只用已放行的字节计量，丢弃的重传包不再占用额度。
         if !blocked && meter.exceeded(totals[0], clock.elapsed()) {
             block.set(0, 1, 0)?;
             local_hold = true;

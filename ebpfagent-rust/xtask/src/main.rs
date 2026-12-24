@@ -23,6 +23,7 @@ fn main() -> Result<()> {
     }
 }
 
+// 内核目标没有宿主机的标准库，用当前工具链的 rust-src 编译 core。
 fn build_ebpf() -> Result<()> {
     run(
         Command::new("cargo").args([
@@ -61,6 +62,7 @@ fn test_policy() -> Result<()> {
 }
 
 fn run_user(forwarded: &[String]) -> Result<()> {
+    // 构建以普通用户身份完成，加载探针时才通过 sudo 启动采集器。
     let mut command = Command::new("sudo");
     command.args([
         "-E",

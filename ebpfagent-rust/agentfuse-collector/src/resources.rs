@@ -44,10 +44,12 @@ struct Alert {
 impl Alert {
     fn sample(&mut self, value: Option<f64>) -> Option<&'static str> {
         let limit = self.limit? as f64;
+        // 缺测会打断连续计数，但不能据此解除告警。
         let Some(v) = value else {
             self.streak = 0;
             return None;
         };
+        // 连续三次达到阈值才告警，连续三次低于阈值的 90% 才恢复。
         let change = if self.active {
             v < limit * 0.9
         } else {
@@ -117,12 +119,14 @@ impl Resources {
     }
 
     fn cpu_percent(&mut self, t: Duration, counter: Option<u64>) -> Option<f64> {
+        // 缺测时清空基线，下一次有效读数只用来建立新的采样起点。
         let old = std::mem::replace(&mut self.previous, counter.map(|v| (t, v)));
         let (last, before) = old?;
         let elapsed = t.checked_sub(last)?.as_micros();
         if elapsed == 0 {
             return None;
         }
+        // usage_usec 累加组内各核的运行时间，占满两个核时约为 200%。
         Some(counter?.checked_sub(before)? as f64 * 100.0 / elapsed as f64)
     }
 

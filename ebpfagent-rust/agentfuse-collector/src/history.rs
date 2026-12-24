@@ -19,6 +19,7 @@ impl Run {
         }
     }
 
+    // CPU 和内存分别取峰值，两者未必出现在同一次采样。
     pub fn observe(&mut self, metrics: &Value) {
         if let Some(v) = metrics["cpu_pct"].as_f64() {
             self.cpu_peak = Some(self.cpu_peak.unwrap_or(v).max(v));
@@ -43,6 +44,7 @@ impl Run {
         if self.finalized {
             return;
         }
+        // 组目录删除后就读不到累计 CPU 时间和内核记录的内存峰值。
         let cpu = fs::read_to_string(cg.join("cpu.stat"))
             .ok()
             .and_then(|s| resources::usage(&s));
@@ -59,6 +61,7 @@ impl Run {
         row["boot_id"] = json!(fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .ok()
             .map(|s| s.trim().to_owned()));
+        // 追加失败也不重写，避免退出清理时重复追加同一轮记录。
         self.finalized = true;
         match monitor::append(&Path::new(STATE).join("history.jsonl"), &row) {
             Ok(()) => (),

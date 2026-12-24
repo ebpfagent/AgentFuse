@@ -57,6 +57,7 @@ impl Watch {
         }
         let now: Counts = serde_json::from_value(p["info"]["total_token_usage"].clone())?;
         now.validate()?;
+        // 历史记录也要更新基线，否则开始监听前的消耗会算到第一条增量里。
         let prev = self.last.replace(now);
         if history || prev == Some(now) {
             return Ok(None);
@@ -65,6 +66,7 @@ impl Watch {
             eprintln!("first counter establishes baseline");
             return Ok(None);
         };
+        // 同一份日志的累计值应单调递增，回退时不能继续沿用旧基线。
         let delta = now.delta(prev)?;
         self.seq += 1;
         Ok(Some(
