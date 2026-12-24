@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if (( EUID == 0 )); then echo "Run as an ordinary user with sudo access." >&2; exit 2; fi
 export GOWORK=off
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly-2026-06-28}"
+. ../scripts/rust.sh
 bash ci/check.sh check
 bash ci/check.sh build
 client="$PWD/target/guard-ci"
@@ -13,7 +13,9 @@ sudo -v
 for mode in network freeze behavior; do
     flags=()
     if [[ "$mode" != network ]]; then flags+=("--$mode"); fi
-    sudo python3 -B tests/guard_smoke.py "$client" "${flags[@]}" 2>&1 | tee "target/guard-$mode.log"
+    sudo python3 -E -B tests/guard_smoke.py "$client" "${flags[@]}" 2>&1 | tee "target/guard-$mode.log"
+    grep -q '^PASS child_binding ' "target/guard-$mode.log"
+    grep -q '^PASS task_reclaimed ' "target/guard-$mode.log"
 done
 grep -q '^PASS wallet_guard_network_only ' target/guard-network.log
 grep -q '^PASS wallet_guard_freeze ' target/guard-freeze.log

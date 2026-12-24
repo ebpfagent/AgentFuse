@@ -78,6 +78,13 @@ go-race:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || $CI_PIPELINE_SOURCE == "push"'
       changes:
         - ebpfagent-rust/**/*
+        - scripts/*rust.sh
+        - build.sh
+        - setup.sh
+        - scripts/build.sh
+        - scripts/setup.sh
+        - scripts/doctor.sh
+        - Makefile
         - .gitlab-ci.yml
   variables:
     RUSTUP_TOOLCHAIN: nightly-2026-06-28
@@ -102,7 +109,7 @@ rust-build:
   extends: .rust-job
   script:
     - cargo install --locked --version 0.10.3 bpf-linker
-    - bash ci/check.sh build
+    - ../scripts/build-rust.sh
   artifacts:
     expire_in: 7 days
     paths:

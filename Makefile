@@ -34,3 +34,24 @@ go-smoke: go-build
 	cd ebpfagent-go && ../build/go/ebpfagent </dev/null
 
 go-check: go-doctor go-smoke go-test go-vet go-race
+
+.PHONY: rust-setup rust-doctor rust-build rust-test rust-check rust-runtime rust-integration
+rust-setup:
+	./scripts/setup.sh rust
+
+rust-doctor:
+	./scripts/doctor.sh rust
+
+rust-build:
+	./scripts/build.sh rust
+
+rust-test:
+	cd ebpfagent-rust && bash ci/check.sh check
+
+rust-check: rust-doctor rust-test rust-build
+
+rust-runtime:
+	cd ebpfagent-rust && . ../scripts/rust.sh && python3 tests/verify.py
+
+rust-integration:
+	cd ebpfagent-rust && bash ci/vm.sh

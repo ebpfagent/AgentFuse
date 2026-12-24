@@ -26,8 +26,8 @@ fn main() -> Result<()> {
 fn build_ebpf() -> Result<()> {
     run(
         Command::new("cargo").args([
-            "+nightly",
             "build",
+            "--locked",
             "-p",
             "agentfuse-ebpf",
             "--release",
@@ -42,14 +42,20 @@ fn build_ebpf() -> Result<()> {
 
 fn build_user() -> Result<()> {
     run(
-        Command::new("cargo").args(["build", "--release", "-p", "agentfuse-collector"]),
+        Command::new("cargo").args([
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "agentfuse-collector",
+        ]),
         "collector build",
     )
 }
 
 fn test_policy() -> Result<()> {
     run(
-        Command::new("cargo").args(["test", "-p", "agentfuse-collector"]),
+        Command::new("cargo").args(["test", "--locked", "-p", "agentfuse-collector"]),
         "policy tests",
     )
 }

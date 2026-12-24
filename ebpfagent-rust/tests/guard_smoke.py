@@ -20,7 +20,7 @@ def main():
     ctl = pwd.getpwnam("nobody")
     behavior = sys.argv[2:] == ["--behavior"]
     freeze = sys.argv[2:] == ["--freeze"]
-    if os.geteuid() or uid in (0, ctl.pw_uid) or not gid or not (len(sys.argv) == 2 or freeze or behavior):
+    if not __debug__ or os.geteuid() or uid in (0, ctl.pw_uid) or not gid or not (len(sys.argv) == 2 or freeze or behavior):
         raise SystemExit("Run sudo python3 tests/guard_smoke.py PATH_TO_GO_BINARY [--freeze | --behavior]")
     task = "guard-" + uuid.uuid4().hex[:12]
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
@@ -234,6 +234,9 @@ task_bindings: {json.dumps([dict(registered, cgroup_id=inode)])}
             proc.terminate()
             proc.wait(timeout=16)
         assert proc.returncode == 0
+        sockets = [Path("/run/agentfuse") / (task + ".sock"), Path(binding["control_socket"])]
+        eventually(lambda: not cg.exists() and not any(path.exists() for path in sockets))
+        print("PASS task_reclaimed", task)
         print("PASS behavior_zero_spend" if behavior else "PASS wallet_guard_freeze" if freeze else "PASS wallet_guard_network_only", dropped, "drops")
 
 

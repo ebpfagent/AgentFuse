@@ -3,10 +3,11 @@
 set -eu
 fail() { printf 'doctor: %s\n' "$*" >&2; exit 1; }
 case "${1-go}" in
+    rust) shift; exec "$(dirname "$0")/doctor-rust.sh" "$@" ;;
     go) ;;
-    *) echo 'usage: scripts/doctor.sh [go]' >&2; exit 2 ;;
+    *) echo 'usage: scripts/doctor.sh [go|rust]' >&2; exit 2 ;;
 esac
-[ "$#" -le 1 ] || { echo 'usage: scripts/doctor.sh [go]' >&2; exit 2; }
+[ "$#" -le 1 ] || { echo 'usage: scripts/doctor.sh [go|rust]' >&2; exit 2; }
 cd "$(dirname "$0")/../ebpfagent-go"
 export GOWORK=off GOTOOLCHAIN=local
 for tool in go make awk sort; do

@@ -2,7 +2,7 @@
 
 AgentFuse 面向 Coding Agent 的异常资源消耗场景，采用用户态策略与内核网络控制相结合的方式，对指定任务执行流量监测、网络熔断和恢复。Rust 模块负责任务隔离与控制执行，Token 和费用等业务数据由 Go 模块处理。
 
-[完整回归结果](VALIDATION.md) · [控制端接入](CONTROL_PROTOCOL.md#控制端接入检查) · [进程事件字段](PROCESS_EVENTS.md)
+[构建、环境与验收](docs/DELIVERY.md) · [历史回归结果](VALIDATION.md) · [控制端接入](CONTROL_PROTOCOL.md#控制端接入检查) · [进程事件字段](PROCESS_EVENTS.md)
 
 ## 架构与功能
 
@@ -26,16 +26,14 @@ AgentFuse 面向 Coding Agent 的异常资源消耗场景，采用用户态策�
 
 开发与已有验证环境为 Ubuntu/WSL、x86_64。运行依赖 cgroup v2、内核 BPF/cgroup BPF 支持、Rust nightly、rust-src 和 bpf-linker。完整回归使用 rustfmt、Clippy 和 Python 3.9 及以上版本。任务监督程序需要 root 权限，被保护进程以指定的非 root UID/GID 运行。
 
-在本目录执行：
+从仓库根目录执行。已有 rustup 和系统依赖时，第一行可改成 `make rust-setup`。
 
 ```bash
-rustup toolchain install nightly --component rust-src --component rustfmt --component clippy
-cargo install bpf-linker
-cargo run --locked -p xtask -- build
-./target/release/task doctor
+./setup.sh rust --ubuntu
+make rust-check
 ```
 
-Cargo.lock 固定项目依赖。nightly 工具链尚未固定日期，复现实验时需记录实际工具链和内核版本。doctor 输出基础环境信息，实际加载能力由运行测试验证。
+脚本使用 nightly-2026-06-28、rust-src、rustfmt、Clippy 和 bpf-linker 0.10.3。独立构建用 `./build.sh rust`。以下示例回到 `ebpfagent-rust/` 目录执行。内核测试、权限和跨语言联调见[验收说明](docs/DELIVERY.md)。
 
 ## 使用方法
 

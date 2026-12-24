@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. ../scripts/rust.sh
 case "${1:-}" in
   check)
     cargo fmt --all -- --check
@@ -11,8 +12,10 @@ case "${1:-}" in
     ;;
   build)
     bpf-linker --version
-    cargo build --locked --release -p agentfuse-collector
-    cargo build --locked --release -p agentfuse-ebpf --target bpfel-unknown-none -Z build-std=core
+    cargo run --locked -p xtask -- build
+    for file in task agentfuse-collector usage_summary usage_watch bench_report; do
+      test -x "target/release/$file"
+    done
     for file in agentfuse-ebpf agentfuse-task-ebpf; do
       test -s "target/bpfel-unknown-none/release/$file"
     done
