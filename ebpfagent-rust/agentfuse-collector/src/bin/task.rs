@@ -1,3 +1,4 @@
+use agentfuse_collector::task_binding;
 use anyhow::{bail, Context, Result};
 #[path = "../control.rs"]
 mod control;
@@ -181,7 +182,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if a.len() < 2 || !valid_id(&a[1]) {
-        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task doctor | task recoveries | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml] [--network-only]")
+        bail!("usage: task run ID OBJECT MAX_BYTES WINDOW_MS UID GID -- COMMAND... | task status/trip/resume/shutdown ID | task binding ID [TTL_SECONDS] | task doctor | task recoveries | task list [--json] | task watch | task logs [ID] | task history [ID] | task probe ID [--yaml] [--network-only]")
+    }
+    if a[0] == "binding" {
+        if a.len() > 3 {
+            bail!("usage: task binding ID [TTL_SECONDS]")
+        }
+        let ttl = a.get(2).map(|x| x.parse()).transpose()?.unwrap_or(300);
+        println!("{}", task_binding::Binding::active(&a[1])?.export(ttl)?);
+        return Ok(());
     }
     if matches!(a[0].as_str(), "inspect" | "cleanup") {
         if a.len() != 2 {

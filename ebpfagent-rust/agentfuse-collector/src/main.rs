@@ -1,5 +1,6 @@
 mod policy;
 mod process_identity;
+mod task_stream;
 
 use std::{
     convert::TryInto,
@@ -120,13 +121,25 @@ fn task_inode(id: &str, pid: u32) -> Result<u64> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = parse_args()?;
-    let process = process_identity::ProcessHandle::open(cli.pid)?;
+    let group = if cli.pid == 0 {
+        Some(agentfuse_collector::task_binding::Binding::active(
+            cli.task_id.as_deref().context("missing task")?,
+        )?)
+    } else {
+        None
+    };
+    let process = if group.is_none() {
+        Some(process_identity::ProcessHandle::open(cli.pid)?)
+    } else {
+        None
+    };
     let task_cgroup = cli
         .task_id
         .as_deref()
+        .filter(|_| group.is_none())
         .map(|id| task_inode(id, cli.pid))
         .transpose()?;
-    if task_cgroup.is_some() && process.exited()? {
+    if task_cgroup.is_some() && process.as_ref().context("missing process")?.exited()? {
         bail!("process exited during task binding");
     }
     let layout = process_identity::offsets(&std::fs::read("/sys/kernel/btf/vmlinux")?)?;
@@ -139,13 +152,16 @@ async fn main() -> Result<()> {
     )?;
     identity_config.set(0, layout.0 as u64, 0)?;
     identity_config.set(1, layout.1 as u64, 0)?;
-    identity_config.set(2, 1_000_000_000 / process.ticks_per_second, 0)?;
+    let tick_ns = 1_000_000_000 / process_identity::ticks_per_second()?;
+    identity_config.set(2, tick_ns, 0)?;
 
     use std::os::unix::fs::MetadataExt;
     let ns = std::fs::metadata("/proc/self/ns/pid")?;
-    let target_ns = std::fs::metadata(format!("/proc/{}/ns/pid", cli.pid))?;
-    if (ns.dev(), ns.ino()) != (target_ns.dev(), target_ns.ino()) {
-        bail!("collector and target must share a PID namespace");
+    if group.is_none() {
+        let target_ns = std::fs::metadata(format!("/proc/{}/ns/pid", cli.pid))?;
+        if (ns.dev(), ns.ino()) != (target_ns.dev(), target_ns.ino()) {
+            bail!("collector and target must share a PID namespace");
+        }
     }
     identity_config.set(3, ns.dev(), 0)?;
     identity_config.set(4, ns.ino(), 0)?;
@@ -176,15 +192,6 @@ async fn main() -> Result<()> {
         "sys_enter_execve",
     );
 
-    let target_map = bpf
-        .take_map("TARGET_PIDS")
-        .ok_or_else(|| anyhow!("TARGET_PIDS map not found"))?;
-    let mut target_pids: AyaHashMap<_, u32, u64> = AyaHashMap::try_from(target_map)?;
-    target_pids.insert(cli.pid, process.start_ticks, 0)?;
-    if process.exited()? {
-        bail!("target exited during probe attachment");
-    }
-
     let drops = aya::maps::PerCpuArray::<_, u64>::try_from(
         bpf.take_map("RING_DROPS")
             .context("RING_DROPS missing; rebuild eBPF object")?,
@@ -195,6 +202,23 @@ async fn main() -> Result<()> {
     let ring_buf = RingBuf::try_from(events_map)?;
     // SAFETY: RingBuf owns a stable file descriptor for the entire AsyncFd lifetime.
     let mut async_ring = unsafe { AsyncFd::register(ring_buf)? };
+
+    if let Some(binding) = group {
+        if !binding.live()? {
+            bail!("task ended during attachment")
+        }
+        identity_config.set(5, binding.inode, 0)?;
+        return task_stream::run(&cli, binding, async_ring, drops, tick_ns).await;
+    }
+    let process = process.context("missing process")?;
+    let target_map = bpf
+        .take_map("TARGET_PIDS")
+        .ok_or_else(|| anyhow!("TARGET_PIDS map not found"))?;
+    let mut target_pids: AyaHashMap<_, u32, u64> = AyaHashMap::try_from(target_map)?;
+    target_pids.insert(cli.pid, process.start_ticks, 0)?;
+    if process.exited()? {
+        bail!("target exited during probe attachment");
+    }
 
     let mut policy = PolicyEngine::new(PolicyConfig {
         window_ns: seconds_to_ns(cli.window_sec),
@@ -272,16 +296,7 @@ async fn main() -> Result<()> {
                     observed_start = Some(event.process_start_boottime_ns);
                     sequence += 1;
                     emitted += 1;
-                    let event_kind = match event.event_type {1=>"execve_enter",2=>"connect_enter",3=>"write_enter",4=>"sendto_enter",5=>"thread_exit",_=>"unknown"};
-                    let event_kind = if cli.guard_events {
-                        event_kind.strip_suffix("_enter").unwrap_or(event_kind)
-                    } else { event_kind };
-                    let comm_end=event.comm.iter().position(|b|*b==0).unwrap_or(event.comm.len());
-                    let mut row=serde_json::json!({"schema_version":2,"kind":"process_event","stream_id":stream_id,"sequence":sequence,"boot_id":process.boot_id,"tgid":event.tgid,"tid":event.pid,"process_start_boottime_ns":event.process_start_boottime_ns,"event_monotonic_ns":event.timestamp_ns,"cgroup_id":event.cgroup_id,"comm":String::from_utf8_lossy(&event.comm[..comm_end]),"event_type":event_kind,"requested_bytes":event.bytes,"fd":event.fd,"dst_port":u16::from_be(event.dst_port_be)});
-                    if let Some(id) = &cli.task_id {
-                        row["task_id"] = serde_json::json!(id);
-                    }
-                    println!("{row}");
+                    emit_event(&cli,&event,&stream_id,sequence,&process.boot_id);
                     if let Some(trigger) = policy.observe(to_policy_event(&event)) {
                         let reason = match trigger.reason {
                             TriggerReason::EventRate => "event_rate",
@@ -334,12 +349,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn emit_event(cli: &Cli, event: &AgentFuseEvent, stream_id: &str, sequence: u64, boot_id: &str) {
+    let event_kind = match event.event_type {
+        1 => "execve_enter",
+        2 => "connect_enter",
+        3 => "write_enter",
+        4 => "sendto_enter",
+        5 => "thread_exit",
+        _ => "unknown",
+    };
+    let event_kind = if cli.guard_events {
+        event_kind.strip_suffix("_enter").unwrap_or(event_kind)
+    } else {
+        event_kind
+    };
+    let comm_end = event
+        .comm
+        .iter()
+        .position(|b| *b == 0)
+        .unwrap_or(event.comm.len());
+    let mut row = serde_json::json!({"schema_version":2,"kind":"process_event","stream_id":stream_id,"sequence":sequence,"boot_id":boot_id,"tgid":event.tgid,"tid":event.pid,"process_start_boottime_ns":event.process_start_boottime_ns,"event_monotonic_ns":event.timestamp_ns,"cgroup_id":event.cgroup_id,"comm":String::from_utf8_lossy(&event.comm[..comm_end]),"event_type":event_kind,"requested_bytes":event.bytes,"fd":event.fd,"dst_port":u16::from_be(event.dst_port_be)});
+    if let Some(id) = &cli.task_id {
+        row["task_id"] = serde_json::json!(id);
+    }
+    println!("{row}");
+}
 fn parse_args() -> Result<Cli> {
     let mut args = std::env::args().skip(1);
     let ebpf_path = args
         .next()
-        .ok_or_else(|| anyhow!("usage: agentfuse-collector <ebpf-object> --pid <PID> [options]"))?;
+        .ok_or_else(|| anyhow!("usage: agentfuse-collector <ebpf-object> (--pid <PID> | --all-processes --task-id <ID>) [options]"))?;
 
+    let mut all = false;
     let mut pid = None;
     let mut task_id = None;
     let mut guard_events = false;
@@ -354,6 +395,7 @@ fn parse_args() -> Result<Cli> {
     while let Some(flag) = args.next() {
         let value = || anyhow!("missing value for {flag}");
         match flag.as_str() {
+            "--all-processes" => all = true,
             "--guard-events" => guard_events = true,
             "--task-id" if task_id.is_none() => task_id = Some(args.next().ok_or_else(value)?),
             "--pid" => pid = Some(args.next().ok_or_else(value)?.parse()?),
@@ -378,11 +420,21 @@ fn parse_args() -> Result<Cli> {
         }
     }
 
+    if all && (pid.is_some() || task_id.is_none() || !matches!(action, FuseAction::Log)) {
+        bail!("--all-processes requires --task-id, log only, without --pid")
+    }
+    if pid == Some(0) {
+        bail!("invalid TGID")
+    }
     Ok(Cli {
         ebpf_path,
         task_id,
         guard_events,
-        pid: pid.ok_or_else(|| anyhow!("--pid is required"))?,
+        pid: if all {
+            0
+        } else {
+            pid.context("--pid or --all-processes is required")?
+        },
         window_sec,
         max_events,
         max_bytes,
@@ -395,7 +447,7 @@ fn parse_args() -> Result<Cli> {
 
 fn print_help() {
     println!(
-        "agentfuse-collector <ebpf-object> --pid <PID>\n\
+        "agentfuse-collector <ebpf-object> (--pid <PID> | --all-processes --task-id <ID>)\n\
          Options:\n\
            --guard-events          use syscall names for Go behavior rules
 \n           --task-id <ID>         require membership in this task cgroup
