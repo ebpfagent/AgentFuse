@@ -30,6 +30,7 @@ pub async fn run(
     drops: PerCpuArray<MapData, u64>,
     tick: u64,
 ) -> Result<()> {
+    // 同一任务内的进程编号可能复用，启动时间不同的实例各自维护事件序号。
     let mut streams = HashMap::<(u32, u64), Stream>::new();
     let mut timer = tokio::time::interval(Duration::from_millis(100));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

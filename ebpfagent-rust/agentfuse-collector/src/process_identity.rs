@@ -153,6 +153,7 @@ impl ProcessHandle {
     }
 }
 pub fn parse_stat(s: &str) -> Result<u64> {
+    // 进程名可含空格和右括号。从最后一个右括号后开始数，第 22 字段的下标为 19。
     let tail = s.rsplit_once(") ").context("invalid proc stat")?.1;
     Ok(tail
         .split_whitespace()

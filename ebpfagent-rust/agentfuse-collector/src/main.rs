@@ -478,6 +478,7 @@ fn try_bind_tracepoint(bpf: &mut Ebpf, program: &str, category: &str, name: &str
 }
 
 fn decode_event(raw: &[u8]) -> Option<AgentFuseEvent> {
+    // 旧版事件的字段布局不同，长度不符时整条丢弃。
     if raw.len() != size_of::<AgentFuseEvent>() {
         return None;
     }

@@ -638,6 +638,7 @@ impl Controller {
                 bail!("another incident owns protection")
             }
         }
+        // 只有持有阻断的事故可以请求恢复，旧事故的重试不能解除新限制。
         let recovery = actions.iter().any(|a| a == ALLOW || a == THAW);
         if recovery && self.state.owner.as_deref() != Some(owner) {
             bail!("no matching active incident")
@@ -692,6 +693,7 @@ impl Controller {
                         return Err(e);
                     }
                     self.state.blocked = false;
+                    // 此时内核已放行。若恢复状态未能落盘，先尝试重新阻断再返回错误。
                     if let Err(e) = self.save() {
                         let _ = backend.block(true);
                         return Err(e);

@@ -24,10 +24,12 @@ fn summarize(report: Replay) -> Result<Value> {
         bail!("incomplete token counters")
     }
     let (mut count, mut total, mut cached) = (0u64, 0u64, 0u64);
+    // 只汇总已结束且有采样的轮次，未结束的轮次留到下一次回放。
     for t in report.turns {
         if t.status != "task_complete" || t.samples == 0 {
             continue;
         }
+        // 缓存输入已包含在总量里，这里只核对分项之和。
         if t.cached_input.checked_add(t.uncached_input_plus_output) != Some(t.total_tokens) {
             bail!("inconsistent token counters")
         }

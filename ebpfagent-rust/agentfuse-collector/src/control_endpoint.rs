@@ -17,6 +17,7 @@ pub fn validate_uid(controller: u32, task: u32) -> Result<()> {
     }
     Ok(())
 }
+// 控制权限按内核提供的对端 UID 判断，不采信请求中自报的身份。
 pub fn peer_uid(stream: &UnixStream) -> Result<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;

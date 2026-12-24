@@ -42,6 +42,7 @@ fn analyze(run: Run) -> Result<serde_json::Value> {
             s.round > 0 && s.mib_s > 0.0 && s.elapsed_ms > 0.0 && s.sender_cpu_ms > 0.0,
             "invalid sample"
         );
+        // 每轮各留一个基准样本和防护样本，不能按输出顺序推断是否开启防护。
         let slot = &mut pairs.entry(s.round).or_insert([None, None])[usize::from(s.guarded)];
         ensure!(slot.is_none(), "duplicate sample in round {}", s.round);
         *slot = Some(s);

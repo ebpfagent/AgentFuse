@@ -27,6 +27,7 @@ fn validate(raw: &[u8], id: &str, command: &str) -> Result<bool> {
         reply.schema_version == 2 && reply.target == id && reply.command_id == command,
         "control reply does not match request"
     );
+    // 阻断必须有对应的放行操作。冻结是可选能力，但必须能解冻。
     let has = |name: &str| reply.capabilities.iter().any(|s| s == name);
     ensure!(
         has(BLOCK) && has(ALLOW),

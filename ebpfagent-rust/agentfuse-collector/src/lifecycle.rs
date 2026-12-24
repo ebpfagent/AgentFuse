@@ -66,6 +66,7 @@ fn check_socket(path: &Path) -> Result<bool> {
     }
 }
 
+// 锁已释放只能说明监督程序不再持锁，清理前还要排除存活或冻结的任务。
 fn eligible(locked: bool, populated: bool, frozen: bool) -> Result<()> {
     ensure!(!locked, "supervisor is still running");
     ensure!(!populated, "task still has processes");

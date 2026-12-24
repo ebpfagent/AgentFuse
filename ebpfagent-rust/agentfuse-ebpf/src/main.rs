@@ -94,6 +94,7 @@ fn count_stage(index: u32) {
 
 #[inline(always)]
 fn publish(event: &AgentFuseEvent) {
+    // 写入失败的事件没有进入用户态，单看用户态序号无法发现这类丢失。
     if EVENTS.output(event, 0).is_err() {
         if let Some(count) = RING_DROPS.get_ptr_mut(0) {
             unsafe {
@@ -234,6 +235,7 @@ fn base_event(event_type: u32) -> Option<AgentFuseEvent> {
     // Slot 5 is enabled only after all probes are attached.
     let group = *IDENTITY_CONFIG.get(5)?;
     let cg = if group != 0 {
+        // 先排除其他任务的事件，再读取进程身份，减少无关探针开销。
         let current = unsafe { bpf_get_current_cgroup_id() };
         if current != group {
             return None;

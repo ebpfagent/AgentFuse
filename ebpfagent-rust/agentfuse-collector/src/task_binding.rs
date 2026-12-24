@@ -30,6 +30,7 @@ impl Binding {
             bail!("invalid task ID")
         }
         let dir = PathBuf::from("/run/agentfuse");
+        // 从管理端读取绑定前，先检查目录归属和写权限，防止其他用户替换端点。
         let meta = dir.symlink_metadata()?;
         if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             bail!("untrusted runtime directory")
@@ -77,6 +78,7 @@ impl Binding {
         }
         Ok(binding)
     }
+    // 任务名可以复用。重新核对组目录和套接字，并确认组内仍有进程。
     pub fn live(&self) -> Result<bool> {
         let check = || -> std::io::Result<bool> {
             let m = self.path.symlink_metadata()?;
@@ -87,6 +89,7 @@ impl Binding {
                     .lines()
                     .any(|s| s == "populated 1"))
         };
+        // 退出清理可能恰好移除了目录或套接字；其他错误交给调用方处理。
         match check() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             r => Ok(r?),
@@ -97,6 +100,7 @@ impl Binding {
         if !(1..=3600).contains(&ttl) {
             bail!("TTL must be 1..3600 seconds")
         }
+        // 导出给 Go 的到期时间用 UTC，与事件里的单调时钟分开计算。
         let expiry = unsafe { libc::time(std::ptr::null_mut()) } + i64::from(ttl);
         let mut tm = std::mem::MaybeUninit::uninit();
         if unsafe { libc::gmtime_r(&expiry, tm.as_mut_ptr()) }.is_null() {

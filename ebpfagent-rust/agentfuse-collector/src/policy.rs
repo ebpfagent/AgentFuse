@@ -111,6 +111,7 @@ impl PolicyEngine {
 
         let last_connect = state.last_api_connect_ns?;
 
+        // 只在最近一次目标连接的有效期内累计写入；入口事件不保证实际发送成功。
         if event.timestamp_ns.saturating_sub(last_connect) > self.config.active_ttl_ns {
             return None;
         }

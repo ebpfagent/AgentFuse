@@ -21,6 +21,7 @@ impl Policy {
     fn settings(&self) -> Result<Vec<(&'static str, String)>> {
         let mut settings = Vec::new();
         if let Some(pct) = self.cpu_pct {
+            // cpu.max 的周期固定为 100000 微秒，每 1% 对应 1000 微秒配额。
             let quota = pct.checked_mul(1000).context("CPU quota overflow")?;
             settings.push(("cpu", format!("{quota} 100000")));
         }
@@ -57,6 +58,7 @@ impl Policy {
 fn counter(stat: &str, key: &str) -> Option<u64> {
     stat.lines().find_map(|s| {
         let mut parts = s.split_whitespace();
+        // 按完整字段名匹配，避免把 oom_kill 计入 oom。
         if parts.next()? != key {
             return None;
         }
@@ -82,6 +84,7 @@ impl Limits {
 
     fn changes(&mut self, values: [Option<u64>; 4]) -> [u64; 4] {
         std::array::from_fn(|i| {
+            // 读不到计数时保留上次读数，下次采样再补算这段增量。
             let Some(v) = values[i] else { return 0 };
             let old = std::mem::replace(&mut self.last[i], v);
             v.saturating_sub(old)

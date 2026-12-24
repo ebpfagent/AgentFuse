@@ -74,6 +74,7 @@ pub fn remote(id: &str, reply: &Value, blocked: Option<bool>) {
 
 pub fn publish(id: &str, mut row: Value) -> io::Result<()> {
     row["ts_ms"] = now().into();
+    // 先写同目录的临时文件，再用 rename 替换，读端不会读到半条 JSON。
     let tmp = Path::new(RUN).join(format!("{id}.snapshot.tmp"));
     let mut file = OpenOptions::new()
         .write(true)
@@ -87,6 +88,7 @@ pub fn publish(id: &str, mut row: Value) -> io::Result<()> {
 }
 
 fn fresh(row: &Value, inode: u64, time: u64) -> bool {
+    // 用 inode 排除同名旧任务的快照。时间戳晚于当前时间的快照也丢弃。
     row["cgroup_inode"] == inode
         && row["ts_ms"]
             .as_u64()
@@ -153,10 +155,12 @@ fn recent(path: &Path, id: Option<&str>, limit: usize) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     let mut f = File::open(path)?;
+    // 只查日志末尾 256 KiB。起点可能落在行中间，解析失败时跳过残行。
     let offset = f.metadata()?.len().saturating_sub(262144);
     f.seek(SeekFrom::Start(offset))?;
     let mut data = Vec::new();
     f.take(262144).read_to_end(&mut data)?;
+    // 先按任务筛选，再取最近的 limit 条，最后恢复原来的时间顺序。
     let mut rows: Vec<_> = data
         .split(|b| *b == b'\n')
         .rev()

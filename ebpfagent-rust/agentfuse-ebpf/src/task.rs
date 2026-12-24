@@ -13,8 +13,10 @@ static BLOCK: Array<u32> = Array::with_max_entries(1, 0);
 static COUNTERS: PerCpuArray<u64> = PerCpuArray::with_max_entries(4, 0);
 #[cgroup_skb(egress)]
 pub fn task_egress(ctx: SkBuffContext) -> i32 {
+    // 读不到开关时按阻断处理，避免映射异常导致意外放行。
     let blocked = BLOCK.get(0).copied().unwrap_or(1) != 0;
     let index = if blocked { 2 } else { 0 };
+    // 统计槽缺失只影响计数，包的去留仍由 blocked 决定。
     if let Some(p) = COUNTERS.get_ptr_mut(index) {
         unsafe {
             *p = (*p).wrapping_add(ctx.len() as u64);
