@@ -57,6 +57,13 @@ type Solver interface {
 	Solve(ctx context.Context, e *model.AggregatedEvent) (Severity, string)
 }
 
+// PathSolver declares which operations need path evidence. Other solvers
+// (including extensions) still receive events without a path.
+type PathSolver interface {
+	Solver
+	MatchesSyscall(string) bool
+}
+
 // 多事件资源（逻辑异常检测接口）
 type Dealwith interface {
 	Init(ctx context.Context) error

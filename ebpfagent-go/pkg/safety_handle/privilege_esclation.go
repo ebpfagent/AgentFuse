@@ -25,9 +25,11 @@ func NewPrivilegeEsc() *PrivilegeEsc {
 
 func (p *PrivilegeEsc) Name() string { return "PrivilegeEsc" }
 
+func (*PrivilegeEsc) MatchesSyscall(op string) bool { return op == "unlinkat" || op == "write" }
+
 // 仅对write/unlinkat触发告警
 func (p *PrivilegeEsc) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	if e.SyscallName() != "unlinkat" && e.SyscallName() != "write" {
+	if !p.MatchesSyscall(e.SyscallName()) {
 		return solution.SevInfo, ""
 	}
 	pathname := filepath.Clean(e.Path)

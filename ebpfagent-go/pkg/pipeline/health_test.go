@@ -10,6 +10,7 @@ import (
 
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/model"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/rl_handle"
+	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/pkg/safety_handle"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/settings"
 	"github.com/ebpfagent/ebpfagent-project/ebpfagent-go/solution"
 )
@@ -207,5 +208,33 @@ func TestResultFaultDoesNotStrandProbe(t *testing.T) {
 	s := p.Health()
 	if s[0].Panics != 1 || s[0].Skipped != 1 || s[1].Completed != 2 {
 		t.Fatal(s)
+	}
+}
+
+func TestPathCoveragePerRule(t *testing.T) {
+	out := new(findings)
+	solvers := []solution.Solver{safety_handle.NewSensitiveFile(), safety_handle.NewSudoOver(nil), safety_handle.NewDealShell(nil)}
+	p := New(nil, out, solvers, nil, solution.SevInfo, 1, false)
+	defer p.Close()
+	e := process(1, 1, "write")
+	p.ProcessEvent(t.Context(), &e)
+	h := p.Health()
+	for _, s := range h[:2] {
+		if s.LastGap != solution.MissingField || s.Insufficient != 1 || s.Calls != 0 || s.Hits != 0 || s.Errors != 0 {
+			t.Fatal(s)
+		}
+	}
+	if h[2].Insufficient != 0 || len(out.results) != 0 || p.Stats().Incomplete != 1 {
+		t.Fatal(h, out.results, p.Stats())
+	}
+
+	// The next event can supply the missing evidence on the same stream.
+	e = process(1, 2, "write")
+	e.Path = "/etc/shadow"
+	p.ProcessEvent(t.Context(), &e)
+	h = p.Health()
+	if h[0].Calls != 1 || h[0].Hits != 1 || h[1].Hits != 0 || len(out.results) != 1 ||
+		out.results[0].Category != solution.AlertSecurity || out.results[0].Status != solution.EvidenceComplete {
+		t.Fatal(h, out.results)
 	}
 }

@@ -24,6 +24,10 @@ func NewSensitiveFile() *SensitiveFile {
 
 func (s *SensitiveFile) Name() string { return "SensitiveFile" }
 
+func (*SensitiveFile) MatchesSyscall(op string) bool {
+	return op == "openat" || op == "read" || op == "write" || op == "unlinkat"
+}
+
 // 区分写入（Critical）和读取（High/Info）。
 func (s *SensitiveFile) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
 	// 操作检查
@@ -32,7 +36,7 @@ func (s *SensitiveFile) Solve(_ context.Context, e *model.AggregatedEvent) (solu
 		return solution.SevInfo, ""
 	}
 	sys := e.SyscallName()
-	if sys != "openat" && sys != "read" && sys != "write" && sys != "unlinkat" {
+	if !s.MatchesSyscall(sys) {
 		return solution.SevInfo, ""
 	}
 	isWrite := sys == "write" || sys == "unlinkat"

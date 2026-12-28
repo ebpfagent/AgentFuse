@@ -118,20 +118,18 @@ func analyzeStream(ctx context.Context, cfg *settings.Config, input *os.File, on
 	if !v2 {
 		log.Println("当前协议未提供 read/write/ptrace，停用 IO 频率、进程内存读写与 ptrace 规则。openat 只表示打开尝试，路径缺失仅统计证据不足。旧版身份仅有 Comm 和 PID，无法区分复用。")
 	} else {
-		log.Println("v2 能力受限 evidence_status=insufficient evidence_reasons=[missing_field] 无路径、目标 IP 或 TLS 正文，停用依赖这些字段的规则。仅统计连接端口、IO 请求和调用类型序列。")
+		log.Println("v2 安全规则按事件检查 path；缺少可用路径时计入对应规则的 Insufficient，不推断文件目标。网络仅统计端口，未提供 TLS 正文。")
 	}
-	// 注册单事件安全检测器
-	var solvers []solution.Solver
-	if !v2 {
-		solvers = []solution.Solver{
-			safety_handle.NewDealShell(cfg.Allow.ShellProcesses),
-			safety_handle.NewPreloadDetect(),
-			safety_handle.NewPrivilegeEsc(),
-			safety_handle.NewProcAccess(),
-			safety_handle.NewSudoOver(cfg.Allow.PackageManagers),
-			safety_handle.NewSensitiveFile(),
-			safety_handle.NewWorkspaceViolation(cfg.Allow.Workspace, cfg.Allow.TempDirs, cfg.Allow.AllowedDeleters),
-		}
+	// Both protocols use the same rules. A missing field affects one event,
+	// never the registration of an entire class of detectors.
+	solvers := []solution.Solver{
+		safety_handle.NewDealShell(cfg.Allow.ShellProcesses),
+		safety_handle.NewPreloadDetect(),
+		safety_handle.NewPrivilegeEsc(),
+		safety_handle.NewProcAccess(),
+		safety_handle.NewSudoOver(cfg.Allow.PackageManagers),
+		safety_handle.NewSensitiveFile(),
+		safety_handle.NewWorkspaceViolation(cfg.Allow.Workspace, cfg.Allow.TempDirs, cfg.Allow.AllowedDeleters),
 	}
 
 	// 逻辑检测器

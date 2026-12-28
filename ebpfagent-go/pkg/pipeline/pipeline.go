@@ -29,13 +29,14 @@ type Options struct {
 }
 
 type item struct {
-	generation uint64
-	gap        solution.EvidenceReason
-	reserved   bool
-	ctx        context.Context
-	event      model.AggregatedEvent
-	at         time.Time
-	done       chan struct{}
+	generation  uint64
+	gap         solution.EvidenceReason
+	reserved    bool
+	missingPath bool
+	ctx         context.Context
+	event       model.AggregatedEvent
+	at          time.Time
+	done        chan struct{}
 }
 
 type Pipeline struct {

@@ -37,18 +37,24 @@ var eventTypeNames = map[uint32]string{
 	6: "ssl_data",
 }
 
+func knownSyscall(op string) bool {
+	switch op {
+	case "read", "write", "connect", "execve", "unlinkat", "openat", "clone":
+		return true
+	}
+	return false
+}
+
 // 返回事件类型的系统调用名称
 func (e *AggregatedEvent) SyscallName() string {
 	if e.V2 != nil {
 		if e.V2.Kind != ProcessEventKind {
 			return e.V2.Kind
 		}
-		switch e.V2.EventType {
-		case "read", "write", "connect", "execve", "unlinkat", "openat", "clone", ThreadExit:
+		if e.V2.EventType == ThreadExit || knownSyscall(e.V2.EventType) {
 			return e.V2.EventType
-		default:
-			return "unknown"
 		}
+		return "unknown"
 	}
 	if name, ok := eventTypeNames[e.EventType]; ok {
 		return name

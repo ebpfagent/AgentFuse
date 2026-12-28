@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -39,11 +40,12 @@ type monitor struct {
 	probes, successes int
 }
 type check struct {
-	solver  solution.Solver
-	dealer  solution.Dealwith
-	monitor *monitor
-	id      string
-	timeout time.Duration
+	solver   solution.Solver
+	pathRule solution.PathSolver
+	dealer   solution.Dealwith
+	monitor  *monitor
+	id       string
+	timeout  time.Duration
 }
 
 func (p *Pipeline) register(o Options, solvers []solution.Solver, dealers []solution.Dealwith) {
@@ -56,7 +58,8 @@ func (p *Pipeline) register(o Options, solvers []solution.Solver, dealers []solu
 		p.checks = append(p.checks, c)
 	}
 	for _, s := range solvers {
-		add(check{solver: s, id: "security." + s.Name()})
+		rule, _ := s.(solution.PathSolver)
+		add(check{solver: s, pathRule: rule, id: "security." + s.Name()})
 	}
 	for i, d := range dealers {
 		id := fmt.Sprintf("dealer.%d", i)
@@ -244,6 +247,30 @@ func (p *Pipeline) detect(ctx *solution.EventContext, v *item, c *check) (ok boo
 			ok = false
 		}
 	}()
+	if c.pathRule != nil {
+		op := v.event.SyscallName()
+		if !c.pathRule.MatchesSyscall(op) {
+			return true
+		}
+		// A shell basename is meaningful for execve. Other targets require
+		// an absolute path; a relative path needs dirfd/cwd resolution.
+		path := v.event.Path
+		if path == "" || (op != "execve" && !filepath.IsAbs(path)) {
+			if m := c.monitor; m != nil {
+				m.mu.Lock()
+				m.stats.Insufficient++
+				m.stats.LastGap = solution.MissingField
+				m.mu.Unlock()
+			}
+			// Count this evidence gap once across all applicable rules. It
+			// is neither a detector call nor an alert or a breaker failure.
+			if !v.missingPath {
+				v.missingPath = true
+				p.incomplete.Add(1)
+			}
+			return true
+		}
+	}
 	if ctx.Err() != nil {
 		if m := c.monitor; m != nil {
 			m.mu.Lock()

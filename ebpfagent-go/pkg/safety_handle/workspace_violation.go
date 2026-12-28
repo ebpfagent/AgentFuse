@@ -17,6 +17,8 @@ type WorkspaceViolation struct {
 
 func (s *WorkspaceViolation) Name() string { return "WorkspaceViolation" }
 
+func (*WorkspaceViolation) MatchesSyscall(op string) bool { return op == "unlinkat" }
+
 func NewWorkspaceViolation(workspace string, tempDirs []string, allowlist []string) *WorkspaceViolation {
 	dirs := make([]string, 0, 1+len(tempDirs))
 	for _, dir := range append([]string{workspace}, tempDirs...) {
@@ -33,7 +35,7 @@ func NewWorkspaceViolation(workspace string, tempDirs []string, allowlist []stri
 }
 
 func (w *WorkspaceViolation) Solve(ctx context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	if e.SyscallName() != "unlinkat" || !filepath.IsAbs(e.Path) {
+	if !w.MatchesSyscall(e.SyscallName()) || !filepath.IsAbs(e.Path) {
 		return solution.SevInfo, ""
 	}
 

@@ -20,10 +20,12 @@ func NewPreloadDetect() *PreloadDetect {
 
 func (p *PreloadDetect) Name() string { return "PreloadDetect" }
 
+func (*PreloadDetect) MatchesSyscall(op string) bool { return op == "unlinkat" || op == "write" }
+
 // 仅对写入ld.so.preload的操作告警。
 // openat/read是动态链接器的正常行为（每个进程启动时都访问），不产生告警。
 func (p *PreloadDetect) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	if e.SyscallName() != "unlinkat" && e.SyscallName() != "write" {
+	if !p.MatchesSyscall(e.SyscallName()) {
 		return solution.SevInfo, ""
 	}
 	if filepath.Clean(e.Path) != p.preloadPath {

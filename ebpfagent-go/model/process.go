@@ -56,6 +56,8 @@ type ProcessEvent struct {
 	StreamID               string  `json:"stream_id"`
 	Sequence               *uint64 `json:"sequence"`
 	EventType              string  `json:"event_type"`
+	Path                   string  `json:"path,omitempty"`
+	PathTruncated          bool    `json:"path_truncated,omitempty"`
 	RequestedBytes         *uint64 `json:"requested_bytes"`
 	FD                     *int32  `json:"fd"`
 	DstPort                *uint16 `json:"dst_port"`
@@ -115,13 +117,13 @@ func (n *number[T]) ptr() *T {
 	return &n.value
 }
 
-// Avoid last-key-wins ambiguity for fields used to authorize a task.
-type identityString struct {
-	value         string
+// Reject duplicate identity or evidence fields instead of silently using the last value.
+type uniqueField[T string | bool] struct {
+	value         T
 	present, null bool
 }
 
-func (v *identityString) UnmarshalJSON(raw []byte) error {
+func (v *uniqueField[T]) UnmarshalJSON(raw []byte) error {
 	if v.present {
 		return ErrFields
 	}
@@ -134,14 +136,17 @@ func DecodeV2(line []byte) (AggregatedEvent, error) {
 	var empty AggregatedEvent
 	var w struct {
 		ProcessEvent
-		Task       identityString `json:"task_id"`
-		Boot       identityString `json:"boot_id"`
-		Kernel     number[uint64] `json:"event_monotonic_ns"`
-		Start      number[uint64] `json:"process_start_boottime_ns"`
-		Requested  number[uint64] `json:"requested_bytes"`
-		Port       number[uint16] `json:"dst_port"`
-		Descriptor number[int32]  `json:"fd"`
-		Group      number[uint64] `json:"cgroup_id"`
+		Operation  uniqueField[string] `json:"event_type"`
+		PathValue  uniqueField[string] `json:"path"`
+		Truncated  uniqueField[bool]   `json:"path_truncated"`
+		Task       uniqueField[string] `json:"task_id"`
+		Boot       uniqueField[string] `json:"boot_id"`
+		Kernel     number[uint64]      `json:"event_monotonic_ns"`
+		Start      number[uint64]      `json:"process_start_boottime_ns"`
+		Requested  number[uint64]      `json:"requested_bytes"`
+		Port       number[uint16]      `json:"dst_port"`
+		Descriptor number[int32]       `json:"fd"`
+		Group      number[uint64]      `json:"cgroup_id"`
 	}
 	if !utf8.Valid(line) {
 		return empty, ErrJSON
@@ -152,6 +157,7 @@ func DecodeV2(line []byte) (AggregatedEvent, error) {
 		}
 		return empty, ErrFields
 	}
+	w.EventType = w.Operation.value
 	w.TaskID, w.BootID, w.EventMonotonicNs = w.Task.value, w.Boot.value, w.Kernel.ptr()
 	if w.TaskID != "" && !validTaskID(w.TaskID) {
 		return empty, ErrFields
@@ -167,12 +173,26 @@ func DecodeV2(line []byte) (AggregatedEvent, error) {
 	if !validID(w.StreamID) || w.Sequence == nil || len(w.EventType) > 96 || len(w.Comm) > 128 || len(w.BootID) > 128 {
 		return empty, ErrFields
 	}
+	// Rust can emit syscall entry names with or without --guard-events.
+	// Normalize only known entry events, never exits or arbitrary extensions.
+	if op, ok := strings.CutSuffix(w.EventType, "_enter"); w.Kind == ProcessEventKind && ok && knownSyscall(op) {
+		w.EventType = op
+	}
 	m := &Metadata{TaskID: w.TaskID, Kind: w.Kind, StreamID: w.StreamID, Sequence: *w.Sequence, EventType: w.EventType, TID: w.TID, EventMonotonicNs: w.EventMonotonicNs, CgroupID: w.CgroupID, RequestedBytes: w.RequestedBytes, FD: w.FD, DstPort: w.DstPort}
 	m.TaskStatus = TaskMissing
 	if m.TaskID != "" {
 		m.TaskStatus = TaskUnverified
 	}
 	e := AggregatedEvent{V2: m, Comm: w.Comm}
+	// Never resolve an fd via /proc after the event: it may have been reused.
+	// Discard unusable path evidence without losing the independent IO sample.
+	if w.Kind == ProcessEventKind && !w.Truncated.value && !w.Truncated.null &&
+		len(w.PathValue.value) <= 4096 && !strings.ContainsRune(w.PathValue.value, 0) {
+		e.Path = w.PathValue.value
+	}
+	if w.PathValue.null {
+		m.NullFields = append(m.NullFields, "path")
+	}
 	if w.DstPort != nil {
 		e.DstPort = *w.DstPort
 	}

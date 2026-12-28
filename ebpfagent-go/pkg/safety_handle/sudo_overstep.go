@@ -33,14 +33,19 @@ func NewSudoOver(allowlist []string) *SudoOver {
 
 func (s *SudoOver) Name() string { return "SudoOver" }
 
+func (*SudoOver) MatchesSyscall(op string) bool {
+	return op == "openat" || op == "read" || op == "write" || op == "unlinkat"
+}
+
 // 仅write/unlinkat触发Critical；读取sudoers是sudo/visudo等工具的常见行为
 // 包管理器和配置管理工具读取sudoers属于正常运维操作，放行
 func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	pathname := filepath.Clean(e.Path)
-	if pathname == "" {
+	sys := e.SyscallName()
+	if !s.MatchesSyscall(sys) {
 		return solution.SevInfo, ""
 	}
 
+	pathname := filepath.Clean(e.Path)
 	hit := false
 	for _, f := range s.sudoFiles {
 		if pathname == f {
@@ -59,8 +64,6 @@ func (s *SudoOver) Solve(_ context.Context, e *model.AggregatedEvent) (solution.
 	if !hit {
 		return solution.SevInfo, ""
 	}
-
-	sys := e.SyscallName()
 
 	// 包管理器和配置管理工具对sudoers的访问是正常的
 	for _, pm := range s.packageManagers {

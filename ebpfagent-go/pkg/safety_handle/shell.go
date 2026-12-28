@@ -32,9 +32,11 @@ func (s *DealShell) SetEnabled(enabled bool) { s.enabled = enabled }
 
 func (s *DealShell) Name() string { return "DealShell" }
 
+func (*DealShell) MatchesSyscall(op string) bool { return op == "execve" }
+
 // 检测execve是否启动了已知shell
 func (s *DealShell) Solve(_ context.Context, e *model.AggregatedEvent) (solution.Severity, string) {
-	if !s.enabled || e.SyscallName() != "execve" {
+	if !s.enabled || !s.MatchesSyscall(e.SyscallName()) {
 		return solution.SevInfo, ""
 	}
 
